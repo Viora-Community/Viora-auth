@@ -636,7 +636,13 @@ test('a new community can style every text channel with Viora AI', async () => {
     const suggestion = await call(svc, h.res, 'alice_token', 'POST', `/api/community/communities/${community.id}/channels/${ch.id}/design`, {});
     assert.equal(suggestion.res.code, 200, ch.name);
     assert.equal(suggestion.res.body.suggestion.preset, 'general');
+    const saved = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${ch.id}`, { design: { mode: 'manual', preset: suggestion.res.body.suggestion.preset, by: 'ai' }, onlyIfAuto: true });
+    assert.equal(saved.res.code, 200, ch.name);
+    assert.equal(saved.res.body.channel.design.by, 'ai');
   }
+  const boot = await call(svc, h.res, 'alice_token', 'GET', '/api/community/bootstrap');
+  const styled = boot.res.body.communities.find(c => c.id === community.id).channels.filter(ch => ch.design?.by === 'ai');
+  assert.equal(styled.length, 9, 'every text channel saved its AI design');
 });
 
 test('Viora AI design suggestions fail safely when output or AI is unavailable', async () => {
