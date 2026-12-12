@@ -621,6 +621,24 @@ test('Viora AI can suggest a channel design for admins', async () => {
   assert.equal((await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/channels/${channel.id}/design`, {})).res.code, 403);
 });
 
+test('a new community can style every text channel with Viora AI', async () => {
+  const h = harness({ generate: async () => '{"preset":"general","reason":"A friendly place to talk."}' });
+  const svc = createCommunityService(h.deps);
+  const created = await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', {
+    name: 'Full House',
+    description: 'A community with many channels.',
+    channels: Array.from({ length: 8 }, (_, i) => ({ name: 'channel-' + (i + 1) }))
+  });
+  const community = created.res.body.community;
+  const text = community.channels.filter(ch => ch.type !== 'announcement');
+  assert.equal(text.length, 9, 'General plus eight custom channels');
+  for (const ch of text) {
+    const suggestion = await call(svc, h.res, 'alice_token', 'POST', `/api/community/communities/${community.id}/channels/${ch.id}/design`, {});
+    assert.equal(suggestion.res.code, 200, ch.name);
+    assert.equal(suggestion.res.body.suggestion.preset, 'general');
+  }
+});
+
 test('Viora AI design suggestions fail safely when output or AI is unavailable', async () => {
   const bad = harness({ generate: async () => 'not a design' });
   const badSvc = createCommunityService(bad.deps);

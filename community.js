@@ -527,7 +527,7 @@ export function createCommunityService(deps) {
     const { community: c, channel } = ctx;
     if (!canManage(c, me.id)) throw httpError(403, 'Only admins and the owner can ask Viora AI for a design.');
     if (!generate) throw httpError(503, 'Viora AI is not configured on this server yet.');
-    if (!rate(me.id, 'design-suggest', 8, 60e3)) throw httpError(429, 'Please wait a moment before asking Viora AI again.');
+    if (!rate(me.id, 'design-suggest', 20, 60e3)) throw httpError(429, 'Please wait a moment before asking Viora AI again.');
     const system = `You are Viora AI's channel designer for a community chat. Choose exactly one layout preset from: ${[...DESIGN_PRESETS].join(', ')}.\nRules: use "announcements" only for official news channels; use "bugs" for defects and reports; use "requests" for ideas, feedback and feature votes; use "help" for questions and answers; use "development" for code and engineering; use "showcase" for projects, art and media; use "off-topic" for relaxed chat; otherwise use "general".\nReturn ONLY JSON: {"preset":"one preset id","reason":"one short sentence"}. Do not use markdown or add other keys.`;
     const user = `Community: ${c.name}\nCommunity description: ${c.description || 'No description'}\nChannel: #${channel.name}\nChannel type: ${channel.type}\nChannel topic: ${channel.topic || 'No topic'}`;
     let raw;
