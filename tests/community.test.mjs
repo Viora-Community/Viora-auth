@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCommunityService, parseReminder } from '../community.js';
 
-function harness({ ai = true } = {}) {
+function harness({ ai = true, generate: generateFn = null } = {}) {
   const jsonStore = new Map();
   const objects = new Map();
   const notifications = [];
@@ -32,12 +32,12 @@ function harness({ ai = true } = {}) {
     json: (r, code, data) => { r.code = code; r.body = data; return true; },
     readBody: async req => req.body || {},
     cors: () => ({}),
-    generate: ai ? async ({ messages }) => {
+    generate: ai ? (generateFn || (async ({ messages }) => {
       const prompt = messages.map(m => m.content).join('\n');
       if (/ONLY JSON with keys to, subject, body/.test(prompt)) return JSON.stringify({ to: 'Bob', subject: 'Doctor appointment', body: 'Hi Bob, I wanted to tell you about my doctor appointment.' });
       if (/JSON array of 5 to 7 short checklist items/.test(prompt)) return JSON.stringify(['Pick the topic', 'Research sources', 'Write the outline', 'Build the project', 'Review together', 'Present it']);
       return 'A clear answer from Viora AI.';
-    } : null,
+    })) : null,
     searchWeb: async () => ({ sources: [{ title: 'Laptop guide', url: 'https://example.com/laptops', snippet: 'Affordable laptops for students.' }] }),
     signMedia: key => key,
     verifyMedia: tokenValue => tokenValue,
@@ -266,6 +266,57 @@ test('Viora AI creates a shared checklist and polls can be voted on', async () =
   assert.equal(poll.poll.options.length, 3);
   const voted = await call(svc, h.res, 'bob_token', 'POST', `/api/community/messages/${poll.id}/vote`, { scopeType: 'channel', scopeId: channel.id, optionId: poll.poll.options[0].id });
   assert.equal(voted.res.body.message.poll.options[0].votes.length, 1);
+});
+
+test('a plain Viora AI answer can be regenerated in place', async () => {
+  const h = harness();
+  const svc = createCommunityService(h.deps);
+  const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Regenerate Room' })).res.body.community;
+  const channel = community.channels[0];
+  await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Explain how AI works' });
+  await svc.drainAI();
+  let messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
+  const reply = messages.find(m => m.ai);
+  assert.ok(reply);
+  assert.equal(reply.regenerable, true);
+  const bobView = await call(svc, h.res, 'bob_token', 'GET', `/api/community/channels/${channel.id}/messages`);
+  assert.equal(bobView.res.body.messages.find(m => m.ai).regenerable, false, 'only the asker can regenerate the reply');
+
+  const member = await call(svc, h.res, 'bob_token', 'POST', '/api/community/ai/regenerate', { scopeType: 'channel', scopeId: channel.id, messageId: reply.id });
+  assert.equal(member.code, 403);
+  const outsider = await call(svc, h.res, 'carol_token', 'POST', '/api/community/ai/regenerate', { scopeType: 'channel', scopeId: channel.id, messageId: reply.id });
+  assert.equal(outsider.code, 403);
+
+  const again = await call(svc, h.res, 'alice_token', 'POST', '/api/community/ai/regenerate', { scopeType: 'channel', scopeId: channel.id, messageId: reply.id });
+  ok(again);
+  assert.equal(again.res.body.message.id, reply.id, 'the same message is updated, not duplicated');
+  assert.equal(again.res.body.message.content, 'A clear answer from Viora AI.');
+  assert.ok(again.res.body.message.editedAt);
+
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Make a checklist for our science project' });
+  await svc.drainAI();
+  messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
+  const checklist = messages.find(m => m.tasks);
+  assert.equal(checklist.regenerable, false, 'a fixed result offers no regenerate action');
+  assert.equal((await call(svc, h.res, 'alice_token', 'POST', '/api/community/ai/regenerate', { scopeType: 'channel', scopeId: channel.id, messageId: checklist.id })).code, 400);
+});
+
+test('a failed regeneration keeps the current answer', async () => {
+  let calls = 0;
+  const h = harness({ generate: async () => { calls += 1; if (calls > 1) throw new Error('provider down'); return 'The first answer.'; } });
+  const svc = createCommunityService(h.deps);
+  const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Safe Regenerate' })).res.body.community;
+  const channel = community.channels[0];
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Explain how AI works' });
+  await svc.drainAI();
+  let messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
+  const reply = messages.find(m => m.ai);
+  assert.equal(reply.content, 'The first answer.');
+  const failed = await call(svc, h.res, 'alice_token', 'POST', '/api/community/ai/regenerate', { scopeType: 'channel', scopeId: channel.id, messageId: reply.id });
+  assert.equal(failed.code, 502);
+  messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
+  assert.equal(messages.find(m => m.id === reply.id).content, 'The first answer.', 'the old answer is kept when the provider fails');
 });
 
 test('Viora AI researches with sources, answers, and drafts email only with confirmation', async () => {
@@ -508,4 +559,102 @@ test('@viora answers in a thread under the question, and /viora no longer summon
   const replies = (await list()).filter(m => m.threadId === root.id);
   assert.deepEqual(replies.map(m => m.ai), [true, false, true]);
   assert.equal((await send('stray', 'not-a-message')).threadId, '');
+});
+
+test('channel designs, community brands and pinned posts persist with admin permission', async () => {
+  const h = harness();
+  const svc = createCommunityService(h.deps);
+  const created = await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Design Lab', description: 'Testing channel layouts', brand: 'ocean' });
+  ok(created, 201);
+  const community = created.res.body.community;
+  assert.equal(community.brand, 'ocean');
+  const branded = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}`, { brand: 'mint' });
+  assert.equal(branded.res.body.community.brand, 'mint');
+  assert.equal((await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}`, { brand: 'not-a-brand' })).res.body.community.brand, 'viora');
+
+  const channel = (await call(svc, h.res, 'alice_token', 'POST', `/api/community/communities/${community.id}/channels`, { name: 'bug-reports', topic: 'Crash reports', design: { mode: 'manual', preset: 'bugs' } })).res.body.channel;
+  assert.deepEqual(channel.design, { mode: 'manual', preset: 'bugs' });
+  assert.equal(channel.pinned, null);
+
+  await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
+  assert.equal((await call(svc, h.res, 'bob_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { design: { mode: 'manual', preset: 'showcase' } })).res.code, 403);
+
+  const automatic = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { design: { mode: 'auto', preset: 'showcase' } });
+  assert.deepEqual(automatic.res.body.channel.design, { mode: 'auto', preset: '' });
+  assert.equal((await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { design: { mode: 'manual', preset: 'not-real' } })).res.body.channel.design, null);
+  await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { design: { mode: 'manual', preset: 'bugs' } });
+  const guarded = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { design: { mode: 'manual', preset: 'showcase', by: 'ai' }, onlyIfAuto: true });
+  assert.equal(guarded.res.code, 409);
+  const afterGuard = await call(svc, h.res, 'alice_token', 'GET', `/api/community/communities/${community.id}`);
+  assert.equal(afterGuard.res.body.community.channels.find(ch => ch.id === channel.id).design.preset, 'bugs');
+
+  const message = (await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '[Open] The export button crashes' })).res.body.message;
+  const pinned = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { pinMessageId: message.id });
+  ok(pinned);
+  assert.equal(pinned.res.body.channel.pinned.id, message.id);
+  assert.equal(pinned.res.body.channel.pinned.author, 'Alice Stone');
+  assert.match(pinned.res.body.channel.pinned.content, /export button/);
+  assert.equal((await call(svc, h.res, 'bob_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { pinMessageId: message.id })).res.code, 403);
+
+  const boot = await call(svc, h.res, 'alice_token', 'GET', '/api/community/bootstrap');
+  const persisted = boot.res.body.communities.find(c => c.id === community.id).channels.find(ch => ch.id === channel.id);
+  assert.equal(persisted.pinned.id, message.id);
+  assert.equal(persisted.design.mode, 'manual');
+  assert.equal(persisted.design.preset, 'bugs');
+
+  const unpinned = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${channel.id}`, { pinMessageId: '' });
+  assert.equal(unpinned.res.body.channel.pinned, null);
+  const removed = await call(svc, h.res, 'alice_token', 'DELETE', `/api/community/messages/${message.id}`, { scopeType: 'channel', scopeId: channel.id });
+  assert.equal(removed.res.code, 200);
+});
+
+test('Viora AI can suggest a channel design for admins', async () => {
+  const h = harness({ generate: async ({ messages }) => /channel designer/i.test(messages.map(m => m.content).join('\n')) ? '```json\n{"preset":"showcase","reason":"A visual space for projects."}\n```' : 'A clear answer from Viora AI.' });
+  const svc = createCommunityService(h.deps);
+  const created = await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Makers Guild', description: 'Share projects, art and code.', brand: 'aurora' });
+  const community = created.res.body.community;
+  const channel = community.channels[0];
+  await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
+  const suggestion = await call(svc, h.res, 'alice_token', 'POST', `/api/community/communities/${community.id}/channels/${channel.id}/design`, {});
+  ok(suggestion);
+  assert.deepEqual(suggestion.res.body.suggestion, { preset: 'showcase', reason: 'A visual space for projects.', source: 'ai' });
+  assert.equal((await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/channels/${channel.id}/design`, {})).res.code, 403);
+});
+
+test('a new community can style every text channel with Viora AI', async () => {
+  const h = harness({ generate: async () => '{"preset":"general","reason":"A friendly place to talk."}' });
+  const svc = createCommunityService(h.deps);
+  const created = await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', {
+    name: 'Full House',
+    description: 'A community with many channels.',
+    channels: Array.from({ length: 8 }, (_, i) => ({ name: 'channel-' + (i + 1) }))
+  });
+  const community = created.res.body.community;
+  const text = community.channels.filter(ch => ch.type !== 'announcement');
+  assert.equal(text.length, 9, 'General plus eight custom channels');
+  for (const ch of text) {
+    const suggestion = await call(svc, h.res, 'alice_token', 'POST', `/api/community/communities/${community.id}/channels/${ch.id}/design`, {});
+    assert.equal(suggestion.res.code, 200, ch.name);
+    assert.equal(suggestion.res.body.suggestion.preset, 'general');
+    const saved = await call(svc, h.res, 'alice_token', 'PATCH', `/api/community/communities/${community.id}/channels/${ch.id}`, { design: { mode: 'manual', preset: suggestion.res.body.suggestion.preset, by: 'ai' }, onlyIfAuto: true });
+    assert.equal(saved.res.code, 200, ch.name);
+    assert.equal(saved.res.body.channel.design.by, 'ai');
+  }
+  const boot = await call(svc, h.res, 'alice_token', 'GET', '/api/community/bootstrap');
+  const styled = boot.res.body.communities.find(c => c.id === community.id).channels.filter(ch => ch.design?.by === 'ai');
+  assert.equal(styled.length, 9, 'every text channel saved its AI design');
+});
+
+test('Viora AI design suggestions fail safely when output or AI is unavailable', async () => {
+  const bad = harness({ generate: async () => 'not a design' });
+  const badSvc = createCommunityService(bad.deps);
+  const badCreated = await call(badSvc, bad.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Bad Design Lab' });
+  const badCommunity = badCreated.res.body.community;
+  assert.equal((await call(badSvc, bad.res, 'alice_token', 'POST', `/api/community/communities/${badCommunity.id}/channels/${badCommunity.channels[0].id}/design`, {})).res.code, 502);
+
+  const noAi = harness({ ai: false });
+  const noAiSvc = createCommunityService(noAi.deps);
+  const noAiCreated = await call(noAiSvc, noAi.res, 'alice_token', 'POST', '/api/community/communities', { name: 'No AI Lab' });
+  const noAiCommunity = noAiCreated.res.body.community;
+  assert.equal((await call(noAiSvc, noAi.res, 'alice_token', 'POST', `/api/community/communities/${noAiCommunity.id}/channels/${noAiCommunity.channels[0].id}/design`, {})).res.code, 503);
 });

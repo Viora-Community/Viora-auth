@@ -10,6 +10,8 @@ const AI_ID = 'viora-ai';
 const AI_USER = { id: AI_ID, name: 'Viora Flash', avatar: '', ai: true };
 const ROLES = ['owner', 'admin', 'moderator', 'member'];
 const RANK = { owner: 4, admin: 3, moderator: 2, member: 1 };
+const DESIGN_PRESETS = new Set(['general', 'announcements', 'bugs', 'requests', 'help', 'development', 'showcase', 'off-topic']);
+const COMMUNITY_BRANDS = new Set(['viora', 'ocean', 'aurora', 'sunset', 'rose', 'mint']);
 const LIMITS = {
   message: 4000, name: 80, description: 600, channel: 40, topic: 120, communityNote: 80,
   communitiesOwned: 20, communitiesJoined: 100, channels: 40, members: 500,
@@ -35,6 +37,20 @@ const FILE_TYPES = {
 const NOTIFY_PREF = { message: 'messages', mention: 'mentions', friend: 'friends', friend_request: 'friends', friend_accepted: 'friends', community: 'invites', community_invite: 'invites', ai: 'ai', reminder: 'reminders', system: 'messages' };
 
 const clean = (value, max = 500) => String(value ?? '').replace(/\u0000/g, '').trim().slice(0, max);
+function cleanDesign(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.mode === 'auto') return { mode: 'auto', preset: '' };
+  if (raw.mode !== 'manual') return null;
+  const preset = clean(raw.preset, 40).toLowerCase();
+  return DESIGN_PRESETS.has(preset) ? { mode: 'manual', preset, ...(raw.by === 'ai' ? { by: 'ai' } : {}) } : null;
+}
+function cleanBrand(value) {
+  const brand = clean(value, 20).toLowerCase();
+  return COMMUNITY_BRANDS.has(brand) ? brand : 'viora';
+}
+function pinnedMessage(message) {
+  return { id: message.id, author: message.author?.name || 'Viora member', content: clean(message.content, 240) || 'Sent an attachment', at: message.createdAt || '' };
+}
 const normEmail = value => String(value || '').trim().toLowerCase();
 const uidOf = email => crypto.createHash('sha256').update(normEmail(email)).digest('hex').slice(0, 24);
 const token = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
@@ -272,6 +288,7 @@ export function createCommunityService(deps) {
       replyTo: message.replyTo || null, threadId: message.threadId || '', reactions: message.reactions || {},
       attachments: (message.attachments || []).map(attachmentView),
       tasks: message.tasks || null, poll: message.poll || null, action: message.action || null,
+      regenerable: !!(message.ai && message.prompt && message.promptBy === me && !message.action && !message.tasks && !message.poll),
       private: !!message.privateTo
     };
   }
@@ -291,17 +308,18 @@ export function createCommunityService(deps) {
     const member = c.members[me];
     return { id: channel.id, name: channel.name, type: channel.type, topic: channel.topic || '',
       members: channel.type === 'private' ? (channel.members || []).filter(id => c.members[id]) : [],
-      unread: unread || 0, canPost: canPost(c, channel, me), canManage: RANK[member.role] >= RANK.admin };
+      unread: unread || 0, canPost: canPost(c, channel, me), canManage: RANK[member.role] >= RANK.admin,
+      design: channel.design || null, pinned: channel.pinned || null };
   }
   function communityView(c, me, unread = {}) {
     return { id: c.id, name: c.name, description: c.description, visibility: c.visibility,
       iconUrl: mediaUrl(c.iconId), bannerUrl: mediaUrl(c.bannerId), role: c.members[me].role,
-      memberCount: Object.keys(c.members).length, createdAt: c.createdAt,
+      memberCount: Object.keys(c.members).length, createdAt: c.createdAt, brand: c.brand || 'viora',
       channels: c.channels.filter(ch => channelAccess(c, ch, me)).map(ch => channelView(c, ch, me, unread[ch.id] || 0)) };
   }
   function summaryView(meta) {
     return { id: meta.id, name: meta.name, description: meta.description, visibility: meta.visibility,
-      iconUrl: mediaUrl(meta.iconId), memberCount: meta.memberCount || 0, createdAt: meta.createdAt, joined: false };
+      iconUrl: mediaUrl(meta.iconId), memberCount: meta.memberCount || 0, createdAt: meta.createdAt, joined: false, brand: meta.brand || 'viora' };
   }
 
   /* ---------- notifications and SSE ---------- */
@@ -402,7 +420,7 @@ export function createCommunityService(deps) {
     if (index.communities.filter(c => c.ownerId === me.id).length >= LIMITS.communitiesOwned) throw httpError(400, 'You reached the community limit for your account.');
     const c = {
       id: newId(), name, description: clean(body.description, LIMITS.description), visibility: body.visibility === 'private' ? 'private' : 'public',
-      iconId: mediaRef(body.iconId, 'icon'), bannerId: mediaRef(body.bannerId, 'banner'), ownerId: me.id,
+      iconId: mediaRef(body.iconId, 'icon'), bannerId: mediaRef(body.bannerId, 'banner'), brand: cleanBrand(body.brand), ownerId: me.id,
       members: { [me.id]: { id: me.id, name: me.name, avatar: me.avatar || '', role: 'owner', joinedAt: iso(now()) } },
       channels: [], createdAt: iso(now()), updatedAt: iso(now())
     };
@@ -416,7 +434,7 @@ export function createCommunityService(deps) {
       c.channels.push({ id: newId(), name: channelName, type: 'text', topic: '', members: [], createdAt: iso(now()) });
     }
     await saveCommunity(c);
-    index.communities.push({ id: c.id, name: c.name, description: c.description, visibility: c.visibility, iconId: c.iconId, ownerId: c.ownerId, memberCount: 1, createdAt: c.createdAt });
+    index.communities.push({ id: c.id, name: c.name, description: c.description, visibility: c.visibility, iconId: c.iconId, brand: c.brand, ownerId: c.ownerId, memberCount: 1, createdAt: c.createdAt });
     await saveIndex(index);
     const doc = await getUser(me.id);
     doc.conversations = doc.conversations || [];
@@ -464,6 +482,8 @@ export function createCommunityService(deps) {
     if (!name) throw httpError(400, 'Enter a channel name.');
     if (c.channels.some(ch => ch.name === name)) throw httpError(409, 'A channel with that name already exists.');
     const channel = { id: newId(), name, type, topic: clean(body.topic, LIMITS.topic), members: type === 'private' ? unique([me.id, ...(Array.isArray(body.members) ? body.members : [])]).filter(id => c.members[id]) : [], createdAt: iso(now()) };
+    const design = cleanDesign(body.design);
+    if (design) channel.design = design;
     c.channels.push(channel);
     await saveCommunity(c);
     await rememberChannel(channel.id, c.id);
@@ -483,9 +503,42 @@ export function createCommunityService(deps) {
     }
     if (body.topic !== undefined) channel.topic = clean(body.topic, LIMITS.topic);
     if (channel.type === 'private' && Array.isArray(body.members)) channel.members = unique([me.id, ...body.members]).filter(id => c.members[id]);
+    if (body.design !== undefined) {
+      if (body.onlyIfAuto && channel.design && channel.design.mode !== 'auto') throw httpError(409, 'The channel design changed. Viora AI did not overwrite it.');
+      const design = cleanDesign(body.design);
+      if (design) channel.design = design; else delete channel.design;
+    }
+    if (body.pinMessageId !== undefined) {
+      const pinId = clean(body.pinMessageId, 80);
+      if (!pinId) delete channel.pinned;
+      else {
+        const box = await read(K.messages(channel.id), { messages: [] }, 3000);
+        const message = box.messages.find(m => m.id === pinId && !m.deleted);
+        if (!message) throw httpError(404, 'That message is not in this channel.');
+        if (message.privateTo) throw httpError(400, 'A private message cannot be pinned for everyone.');
+        channel.pinned = { ...pinnedMessage(message), pinnedAt: iso(now()) };
+      }
+    }
     await saveCommunity(c);
     emit(await recipientsForChannel(c, channel), 'channel', { communityId: c.id, channel: channelView(c, channel, me.id) });
     return channelView(c, channel, me.id);
+  }
+  async function suggestChannelDesign(me, communityId, channelId) {
+    const ctx = await contextForChannel(me.id, channelId);
+    if (!ctx || ctx.community.id !== communityId) throw httpError(404, 'Channel not found.');
+    const { community: c, channel } = ctx;
+    if (!canManage(c, me.id)) throw httpError(403, 'Only admins and the owner can ask Viora AI for a design.');
+    if (!generate) throw httpError(503, 'Viora AI is not configured on this server yet.');
+    if (!rate(me.id, 'design-suggest', 20, 60e3)) throw httpError(429, 'Please wait a moment before asking Viora AI again.');
+    const system = `You are Viora AI's channel designer for a community chat. Choose exactly one layout preset from: ${[...DESIGN_PRESETS].join(', ')}.\nRules: use "announcements" only for official news channels; use "bugs" for defects and reports; use "requests" for ideas, feedback and feature votes; use "help" for questions and answers; use "development" for code and engineering; use "showcase" for projects, art and media; use "off-topic" for relaxed chat; otherwise use "general".\nReturn ONLY JSON: {"preset":"one preset id","reason":"one short sentence"}. Do not use markdown or add other keys.`;
+    const user = `Community: ${c.name}\nCommunity description: ${c.description || 'No description'}\nChannel: #${channel.name}\nChannel type: ${channel.type}\nChannel topic: ${channel.topic || 'No topic'}`;
+    let raw;
+    try { raw = await generate({ messages: [{ role: 'system', content: system }, { role: 'user', content: user }], maxTokens: 120 }); }
+    catch { throw httpError(502, 'Viora AI could not suggest a design right now.'); }
+    const parsed = safeJson(String(raw).replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    const preset = clean(parsed?.preset, 40).toLowerCase();
+    if (!DESIGN_PRESETS.has(preset)) throw httpError(502, 'Viora AI did not return a valid design. Choose one manually.');
+    return { preset, reason: clean(parsed?.reason, 160), source: 'ai' };
   }
   async function deleteChannel(me, channelId) {
     const ctx = await contextForChannel(me.id, channelId);
@@ -658,6 +711,10 @@ export function createCommunityService(deps) {
       if (!content) throw httpError(400, 'A message cannot be empty.');
       message.content = content; message.editedAt = iso(now());
       await write(key, box, 3000);
+      if (scopeType === 'channel' && access.channel?.pinned?.id === messageId) {
+        access.channel.pinned = { ...pinnedMessage(message), pinnedAt: access.channel.pinned.pinnedAt || iso(now()) };
+        await saveCommunity(access.community);
+      }
       for (const id of access.recipients) emit([id], 'message-update', { message: messageView(message, id), scopeType, scopeId });
       return messageView(message, me.id);
     });
@@ -675,6 +732,10 @@ export function createCommunityService(deps) {
       if (message.author?.id !== me.id && !(scopeType === 'channel' && RANK[access.member?.role] >= RANK.moderator)) throw httpError(403, 'You can only delete your own messages.');
       message.deleted = true; message.content = ''; message.attachments = []; message.tasks = null; message.poll = null;
       await write(key, box, 3000);
+      if (scopeType === 'channel' && access.channel?.pinned?.id === messageId) {
+        delete access.channel.pinned;
+        await saveCommunity(access.community);
+      }
       emit(access.recipients, 'message-delete', { messageId, scopeType, scopeId });
       return { ok: true };
     });
@@ -766,7 +827,8 @@ export function createCommunityService(deps) {
       attachments: [], createdAt: iso(now()), reactions: {}, ai: true,
       ...(extra.tasks ? { tasks: extra.tasks } : {}), ...(extra.poll ? { poll: extra.poll } : {}),
       ...(extra.action ? { action: extra.action } : {}), ...(extra.privateTo ? { privateTo: extra.privateTo } : {}),
-      ...(extra.threadId ? { threadId: extra.threadId } : {})
+      ...(extra.threadId ? { threadId: extra.threadId } : {}),
+      ...(extra.prompt ? { prompt: clean(extra.prompt, 2000), promptBy: me.id } : {})
     };
     await addMessageToScope(scopeType, scopeId, message);
     if (scopeType === 'channel') {
@@ -827,13 +889,13 @@ export function createCommunityService(deps) {
     } catch {}
   }
   async function runAI(me, scopeType, scopeId, content, community, channel, conversation, threadId) {
-    const say = (text, extra = {}) => postAI(me, scopeType, scopeId, text, { ...extra, threadId });
+    const say = (text, extra = {}) => postAI(me, scopeType, scopeId, text, { ...extra, threadId, ...(extra.noRegenerate ? {} : { prompt, promptBy: me.id }) });
     const prompt = clean(content.replace(/^\s*\/\s*(?:viora|ai)\b/i, '').replace(/@viora\b/gi, ''), 2000).trim();
     const scope = aiScope(scopeType, scopeId);
     const statusRecipients = scopeType === 'channel' && community && channel
       ? await recipientsForChannel(community, channel)
       : conversation ? conversation.members.map(m => m.id) : [me.id];
-    const status = state => emit(statusRecipients, 'ai-status', { ...scope, userId: me.id, state, label: state === 'thinking' ? 'Viora is reading this conversation' : 'Viora finished' });
+    const status = state => emit(statusRecipients, 'ai-status', { ...scope, userId: me.id, state });
     status('thinking');
     try {
       if (!prompt) {
@@ -899,7 +961,7 @@ export function createCommunityService(deps) {
           const notes = sources.map((s, i) => '[' + (i + 1) + '] ' + s.title + ' — ' + (s.snippet || '') + ' (' + s.url + ')').join('\n').slice(0, 6000);
           try { answer = generate ? await generate({ messages: [{ role: 'system', content: 'Summarize the sources for the request in under 200 words, with numbered citations [1], [2]. Do not add facts that are not in the sources.' }, { role: 'user', content: 'Request: ' + prompt + '\n\nSources:\n' + notes }], maxTokens: 700 }) : ''; } catch {}
           if (!answer) answer = sources.map((s, i) => '[' + (i + 1) + '] ' + s.title + ': ' + clean(s.snippet, 220)).join('\n');
-          await say(answer + '\n\n**Sources**\n' + sources.map((s, i) => '[' + (i + 1) + '] [' + clean(s.title, 90) + '](' + s.url + ')').join('\n'));
+          await say(answer + '\n\n**Sources**\n' + sources.map((s, i) => '[' + (i + 1) + '] [' + clean(s.title, 90) + '](' + s.url + ')').join('\n'), { noRegenerate: true });
           await aiDone(me, scopeType, scopeId, 'Viora finished your research');
           return;
         }
@@ -915,6 +977,38 @@ export function createCommunityService(deps) {
       catch (error) { answer = error?.message === 'not_configured' ? 'Viora AI is not configured on this server yet.' : 'I could not reach the AI service right now. Please try again.'; }
       await say(answer);
       await aiDone(me, scopeType, scopeId, 'Viora answered your question');
+    } finally {
+      status('done');
+    }
+  }
+  async function regenerateAI(me, body) {
+    const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
+    const scopeId = clean(body.scopeId, 80);
+    const messageId = clean(body.messageId, 80);
+    if (!scopeId || !messageId) throw httpError(400, 'Choose a reply to regenerate.');
+    if (!rate(me.id, 'ai-regenerate', 6, 60e3)) throw httpError(429, 'Please wait a moment before regenerating again.');
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot regenerate this reply.');
+    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const box = await read(key, { messages: [] }, 3000);
+    const stored = box.messages.find(m => m.id === messageId && (!m.privateTo || m.privateTo === me.id));
+    if (!stored || !stored.ai || stored.deleted) throw httpError(404, 'That reply cannot be regenerated.');
+    if (!stored.prompt || stored.action || stored.tasks || stored.poll) throw httpError(400, 'This reply has a fixed result. Ask Viora again for a new one.');
+    if (stored.promptBy !== me.id) throw httpError(403, 'Only the person who asked can regenerate this reply.');
+    const status = state => emit(access.recipients, 'ai-status', { ...aiScope(scopeType, scopeId), userId: me.id, state });
+    status('thinking');
+    try {
+      let answer = '';
+      try { answer = await aiReply(me, scopeType, scopeId, stored.prompt, await recentContext(scopeType, scopeId, me.id, stored.threadId || '')); }
+      catch (error) {
+        if (error?.status === 503) throw error;
+        throw httpError(502, 'Viora could not write a new response. Your current answer is unchanged.');
+      }
+      answer = clean(answer, 8000);
+      if (!answer) throw httpError(502, 'Viora could not write a new response. Your current answer is unchanged.');
+      const updated = await updateAIMessage(me, stored, answer);
+      if (!updated) throw httpError(404, 'That reply cannot be regenerated.');
+      return { message: messageView(updated, me.id) };
     } finally {
       status('done');
     }
@@ -1315,13 +1409,14 @@ export function createCommunityService(deps) {
           if (body.name !== undefined) { const name = clean(body.name, LIMITS.name); if (name.length < 2) return json(res, 400, { error: 'Enter a community name.' }); c.name = name; }
           if (body.description !== undefined) c.description = clean(body.description, LIMITS.description);
           if (body.visibility === 'public' || body.visibility === 'private') c.visibility = body.visibility;
+          if (body.brand !== undefined) c.brand = cleanBrand(body.brand);
           if (body.iconId !== undefined) c.iconId = mediaRef(body.iconId, 'icon');
           if (body.bannerId !== undefined) c.bannerId = mediaRef(body.bannerId, 'banner');
           c.updatedAt = iso(now());
           await saveCommunity(c);
           const index = await readIndex(); const meta = index.communities.find(x => x.id === id);
-          if (meta) { meta.name = c.name; meta.description = c.description; meta.visibility = c.visibility; meta.iconId = c.iconId; await saveIndex(index); }
-          emit(Object.keys(c.members), 'community', { communityId: id, name: c.name, iconUrl: mediaUrl(c.iconId) });
+          if (meta) { meta.name = c.name; meta.description = c.description; meta.visibility = c.visibility; meta.iconId = c.iconId; meta.brand = c.brand; await saveIndex(index); }
+          emit(Object.keys(c.members), 'community', { communityId: id, name: c.name, iconUrl: mediaUrl(c.iconId), brand: c.brand });
           return json(res, 200, { community: communityView(c, me.id, await unreadFor(c, me.id)) });
         }
         if (method === 'DELETE' && parts.length === 2) {
@@ -1339,9 +1434,12 @@ export function createCommunityService(deps) {
           await auditSafe(me.email, 'community_deleted', id, 'success');
           return json(res, 200, { ok: true });
         }
-        if (method === 'POST' && parts[2] === 'channels') {
+        if (method === 'POST' && parts[2] === 'channels' && parts.length === 3) {
           if (!canManage(c, me.id)) return json(res, 403, { error: 'Only admins and the owner can create channels.' });
           return json(res, 201, { channel: await createChannel(me, id, body) });
+        }
+        if (method === 'POST' && parts[2] === 'channels' && parts[4] === 'design') {
+          return json(res, 200, { suggestion: await suggestChannelDesign(me, id, parts[3]) });
         }
         if (method === 'POST' && parts[2] === 'invite') {
           if (!c.members[me.id]) return json(res, 403, { error: 'Join this community first.' });
@@ -1502,6 +1600,7 @@ export function createCommunityService(deps) {
           return json(res, 200, { ok: true });
         }
       }
+      if (method === 'POST' && path === API + '/ai/regenerate') return json(res, 200, await regenerateAI(me, body));
       if (method === 'POST' && path === API + '/ai/confirm') {
         if (!['confirm', 'decline'].includes(body.decision)) return json(res, 400, { error: 'Choose confirm or decline.' });
         return json(res, 200, await confirmAction(me, body.actionId, body.decision));
