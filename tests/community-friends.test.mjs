@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createCommunityService } from '../community.js';
+
+const uid = email => createHash('sha256').update(email).digest('hex').slice(0, 24);
+const [A, B, C] = ['a@x.com', 'b@x.com', 'c@x.com'];
+
+function setup(users = [{ email: A, name: 'Ann' }, { email: B, name: 'Ben' }, { email: C, name: 'Cat' }]) {
+  const files = new Map();
+  const state = { failReads: false, clock: Date.now() };
+  const svc = createCommunityService({
+    b2Ready: () => true,
+    getJson: async key => { if (state.failReads) throw new Error('B2 GET 500'); await new Promise(r => setTimeout(r, 1)); return structuredClone(files.get(key) ?? null); },
+    putJson: async (key, value) => { await new Promise(r => setTimeout(r, 1)); files.set(key, structuredClone(value)); },
+    listUsers: async () => structuredClone(users),
+    userOf: async req => users.find(u => u.email === req.headers.authorization) || null,
+    json: (res, code, body) => { res.code = code; res.body = body; },
+    readBody: async req => req.body || {}, cors: () => ({}), now: () => state.clock
+  });
+  const call = async (who, method, path, body) => {
+    const res = {};
+    await svc.handle({ method, headers: { authorization: who }, body }, res, new URL('/api/community' + path, 'http://x'));
+    return res;
+  };
+  const boot = async who => (await call(who, 'GET', '/bootstrap')).body;
+  const add = (from, to) => call(from, 'POST', '/friends/requests', { userId: uid(to) });
+  return { call, boot, add, users, files, state };
+}
+const names = list => list.map(x => x.name).sort();
+
+test('two requests to one person at the same moment are both kept', async () => {
+  const s = setup();
+  await Promise.all([s.add(A, C), s.add(B, C)]);
+  assert.deepEqual(names((await s.boot(C)).requests.incoming), ['Ann', 'Ben']);
+});
+
+test('adding someone who already asked you makes you friends', async () => {
+  const s = setup();
+  await s.add(A, B);
+  assert.equal((await s.add(B, A)).body.accepted, true);
+  assert.deepEqual(names((await s.boot(A)).friends), ['Ben']);
+  assert.deepEqual(names((await s.boot(B)).friends), ['Ann']);
+  assert.equal((await s.boot(A)).requests.outgoing.length, 0);
+});
+
+test('a storage failure never overwrites friends', async () => {
+  const s = setup();
+  await s.add(A, B); await s.call(B, 'POST', `/friends/requests/${uid(A)}/accept`);
+  s.state.clock += 10 * 60e3; s.state.failReads = true;
+  assert.equal((await s.add(A, C)).code, 503);
+  s.state.failReads = false;
+  assert.deepEqual(names((await s.boot(A)).friends), ['Ben']);
+});
+
+test('blocking removes the pending request on both sides', async () => {
+  const s = setup();
+  await s.add(A, B);
+  await s.call(A, 'POST', '/block/' + uid(B));
+  assert.equal((await s.boot(B)).requests.incoming.length, 0);
+  assert.notEqual((await s.call(B, 'POST', `/friends/requests/${uid(A)}/accept`)).code, 200);
+});
+
+test('a new account can be found and a direct message keeps the other name', async () => {
+  const s = setup();
+  await s.call(A, 'GET', '/users?q=ben');
+  s.users.push({ email: 'd@x.com', name: 'Dee' }); s.state.clock += 20e3;
+  assert.equal((await s.call(A, 'GET', '/users?q=dee')).body.users[0].name, 'Dee');
+  await s.add(A, B); await s.call(B, 'POST', `/friends/requests/${uid(A)}/accept`);
+  const dm = (await s.call(A, 'POST', '/dms', { userId: uid(B), memberIds: [uid(B)], type: 'dm' })).body.conversation;
+  assert.equal((await s.call(B, 'GET', `/dms/${dm.id}/messages`)).body.conversation.name, 'Ann');
+});

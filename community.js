@@ -132,6 +132,7 @@ export function createCommunityService(deps) {
   const typingSeen = new Map();
   const pendingActions = new Map();
   const audienceCache = new Map();
+  const profiles = new Map();
   const inflightAI = new Set();
   const directory = { at: 0, byId: new Map(), byEmail: new Map() };
   let timer = null, heartbeat = null;
@@ -157,19 +158,20 @@ export function createCommunityService(deps) {
     next.finally(() => { if (locks.get(key) === next) locks.delete(key); }).catch(() => {});
     return next;
   }
+  /* A missing file gives the fallback. A failed read throws: treating it as empty would let the next
+     write replace real messages or friends with nothing. */
+  const CACHE_MIN = 30e3; // this service is the only writer and write() refreshes the cache
   async function read(key, fallback = null, ttl = 5000) {
     const hit = cache.get(key);
     if (hit && hit.until > now()) return structuredClone(hit.value);
-    try {
-      const stored = await getJson(key);
-      const value = stored ?? fallback;
-      if (stored != null) cache.set(key, { value: structuredClone(value), until: now() + ttl });
-      return value;
-    } catch { return fallback; }
+    const stored = await getJson(key);
+    if (stored == null) return fallback;
+    cache.set(key, { value: structuredClone(stored), until: now() + Math.max(ttl, CACHE_MIN) });
+    return stored;
   }
   async function write(key, value, ttl = 5000) {
     await putJson(key, value);
-    cache.set(key, { value: structuredClone(value), until: now() + ttl });
+    cache.set(key, { value: structuredClone(value), until: now() + Math.max(ttl, CACHE_MIN) });
     return value;
   }
   function drop(...keys) { for (const key of keys.flat()) cache.delete(key); }
@@ -188,7 +190,12 @@ export function createCommunityService(deps) {
     const email = normEmail(user?.email);
     const id = uidOf(email);
     let record = null;
-    try { record = deps.getUser ? await deps.getUser(email) : null; } catch {}
+    const known = profiles.get(email);
+    if (known && known.until > now()) record = known.record;
+    else try {
+      record = deps.getUser ? await deps.getUser(email) : null;
+      profiles.set(email, { record, until: now() + 60e3 });
+    } catch {}
     const name = clean(record?.name || user?.name || nameFallback(email), LIMITS.name) || nameFallback(email);
     const avatar = clean(record?.picture || user?.picture || '', 500);
     return { id, email, name, avatar };
@@ -196,25 +203,36 @@ export function createCommunityService(deps) {
   function publicUser(user, status) {
     return { id: user.id, name: user.name, avatar: user.avatar || '', ...(status ? { status } : {}) };
   }
-  async function loadDirectory(fresh = false) {
-    if (!fresh && directory.byId.size && now() - directory.at < 5 * 60e3) return directory;
-    try {
-      const rows = await listUsers();
-      const byId = new Map(), byEmail = new Map();
-      for (const row of rows || []) {
-        if (!row?.email) continue;
-        const email = normEmail(row.email);
-        const id = uidOf(email);
-        const entry = { id, email, name: clean(row.name || nameFallback(email), LIMITS.name), avatar: clean(row.picture || '', 500) };
-        byId.set(id, entry); byEmail.set(email, entry);
-      }
-      directory.at = now(); directory.byId = byId; directory.byEmail = byEmail;
-    } catch {}
+  let directoryLoad = null;
+  function refreshDirectory() {
+    return directoryLoad || (directoryLoad = (async () => {
+      try {
+        const rows = await listUsers();
+        const byId = new Map(), byEmail = new Map();
+        for (const row of rows || []) {
+          if (!row?.email) continue;
+          const email = normEmail(row.email);
+          const id = uidOf(email);
+          const entry = { id, email, name: clean(row.name || nameFallback(email), LIMITS.name), avatar: clean(row.picture || '', 500) };
+          byId.set(id, entry); byEmail.set(email, entry);
+        }
+        directory.at = now(); directory.byId = byId; directory.byEmail = byEmail;
+      } catch {} finally { directoryLoad = null; }
+    })());
+  }
+  async function loadDirectory() {
+    if (!directory.byId.size) await refreshDirectory();
+    else if (now() - directory.at > 60e3) refreshDirectory();
+    return directory;
+  }
+  /* Someone who just signed up is not in the copy yet: reload, at most every 15 seconds. */
+  async function freshDirectory() {
+    if (now() - directory.at > 15e3) await refreshDirectory();
     return directory;
   }
   async function resolveUser(id) {
     const dir = await loadDirectory();
-    return dir.byId.get(String(id)) || null;
+    return dir.byId.get(String(id)) || (await freshDirectory()).byId.get(String(id)) || null;
   }
   function touch(id, status = 'online') {
     const previous = presence.get(id);
@@ -253,6 +271,14 @@ export function createCommunityService(deps) {
     return { ...emptyUser(id), ...doc, settings: { ...emptyUser(id).settings, ...(doc.settings || {}), notifications: { ...emptyUser(id).settings.notifications, ...(doc.settings?.notifications || {}) } } };
   }
   async function saveUser(doc) { return write(K.user(doc.id), doc, 8000); }
+  /* Every change to a user file goes through these locks, so two actions at once cannot erase each other.
+     Ids are locked in sorted order to avoid deadlocks. */
+  function withUsers(ids, fn) {
+    return unique(ids).sort().reduceRight((next, id) => () => withLock('user:' + id, next), fn)();
+  }
+  async function updateUser(id, change) {
+    return withUsers([id], async () => { const doc = await getUser(id); change(doc); await saveUser(doc); return doc; });
+  }
   async function ensureUser(me) {
     return withLock('user:' + me.id, async () => {
       const doc = await getUser(me.id);
@@ -338,10 +364,12 @@ export function createCommunityService(deps) {
     const doc = await getUser(me.id);
     const pref = NOTIFY_PREF[type] || 'messages';
     if (doc.settings.notifications[pref] === false) return null;
-    const box = await read(K.notifications(me.id), { items: [] }, 4000);
     const item = { id: newId(), type, text: clean(message, 300), at: iso(now()), read: false, link: link || null };
-    box.items = [item, ...(box.items || [])].slice(0, LIMITS.notifications);
-    await write(K.notifications(me.id), box, 4000);
+    const box = await withLock(K.notifications(me.id), async () => {
+      const box = await read(K.notifications(me.id), { items: [] }, 4000);
+      box.items = [item, ...(box.items || [])].slice(0, LIMITS.notifications);
+      return write(K.notifications(me.id), box, 4000);
+    });
     emit([me.id], 'notification', { notification: item, unread: box.items.filter(x => !x.read).length });
     return item;
   }
@@ -436,10 +464,7 @@ export function createCommunityService(deps) {
     await saveCommunity(c);
     index.communities.push({ id: c.id, name: c.name, description: c.description, visibility: c.visibility, iconId: c.iconId, brand: c.brand, ownerId: c.ownerId, memberCount: 1, createdAt: c.createdAt });
     await saveIndex(index);
-    const doc = await getUser(me.id);
-    doc.conversations = doc.conversations || [];
-    doc.joined = unique([...(doc.joined || []), c.id]);
-    await saveUser(doc);
+    await updateUser(me.id, doc => { doc.conversations = doc.conversations || []; doc.joined = unique([...(doc.joined || []), c.id]); });
     for (const ch of c.channels) await rememberChannel(ch.id, c.id);
     emit([me.id], 'community', { community: communityView(c, me.id) });
     await auditSafe(me.email, 'community_created', c.id, 'success', { name });
@@ -449,9 +474,7 @@ export function createCommunityService(deps) {
     if (Object.keys(c.members).length >= LIMITS.members) throw httpError(400, 'This community is full.');
     if (!c.members[me.id]) c.members[me.id] = { id: me.id, name: me.name, avatar: me.avatar || '', role, joinedAt: iso(now()) };
     await saveCommunity(c);
-    const doc = await getUser(me.id);
-    doc.joined = unique([...(doc.joined || []), c.id]);
-    await saveUser(doc);
+    await updateUser(me.id, doc => { doc.joined = unique([...(doc.joined || []), c.id]); });
     const index = await readIndex();
     const meta = index.communities.find(x => x.id === c.id);
     if (meta) { meta.memberCount = Object.keys(c.members).length; await saveIndex(index); }
@@ -623,7 +646,8 @@ export function createCommunityService(deps) {
 
   /* ---------- direct messages ---------- */
   async function dmView(conv, me) {
-    const other = conv.members.filter(m => m.id !== me.id);
+    const meId = typeof me === 'string' ? me : me.id;
+    const other = conv.members.filter(m => m.id !== meId);
     return { id: conv.id, type: conv.type, name: conv.type === 'group' ? conv.name : (other[0]?.name || 'Direct message'),
       avatar: conv.type === 'group' ? '' : (other[0]?.avatar || ''), members: conv.members.map(m => publicUser(m, statusOf(m.id))),
       createdBy: conv.createdBy, createdAt: conv.createdAt };
@@ -649,14 +673,15 @@ export function createCommunityService(deps) {
       const other = members.find(m => m.id !== me.id);
       id = 'dm-' + token([me.id, other.id].sort().join('|'));
       const existing = await getConversation(id);
-      if (existing) return dmView(existing, me);
+      if (existing) {
+        for (const member of existing.members) await updateUser(member.id, doc => { doc.conversations = unique([...(doc.conversations || []), id]); });
+        return dmView(existing, me);
+      }
     } else id = 'grp-' + newId();
     const conv = { id, type, name: type === 'group' ? clean(body.name, LIMITS.name) || 'Group chat' : '', members, createdBy: me.id, createdAt: iso(now()) };
     await saveConversation(conv);
     for (const member of members) {
-      const their = await getUser(member.id);
-      their.conversations = unique([...(their.conversations || []), id]);
-      await saveUser(their);
+      await updateUser(member.id, doc => { doc.conversations = unique([...(doc.conversations || []), id]); });
       if (member.id !== me.id) emit([member.id], 'dm', { conversation: await dmView(conv, member.id) });
     }
     return dmView(conv, me.id);
@@ -1134,42 +1159,41 @@ export function createCommunityService(deps) {
   /* ---------- bootstrap and search ---------- */
   async function unreadFor(c, meId) {
     const doc = await getUser(meId);
-    const out = {};
-    for (const ch of c.channels) {
-      if (!channelAccess(c, ch, meId)) continue;
+    const counts = await Promise.all(c.channels.filter(ch => channelAccess(c, ch, meId)).map(async ch => {
       const readAt = doc.reads?.[ch.id] || '';
       const box = await read(K.messages(ch.id), { messages: [] }, 4000);
-      out[ch.id] = box.messages.filter(m => (!m.privateTo || m.privateTo === meId) && m.author?.id !== meId && (!readAt || m.createdAt > readAt)).length;
-    }
-    return out;
+      return [ch.id, box.messages.filter(m => (!m.privateTo || m.privateTo === meId) && m.author?.id !== meId && (!readAt || m.createdAt > readAt)).length];
+    }));
+    return Object.fromEntries(counts);
   }
   async function bootstrap(me) {
     const doc = await ensureUser(me);
-    const index = await readIndex();
-    const communities = [];
-    let joined = doc.joined || [];
-    for (const id of [...new Set(joined)]) {
-      const c = await getCommunity(id);
-      if (!c || !c.members[me.id]) { joined = joined.filter(x => x !== id); continue; }
-      communities.push(communityView(c, me.id, await unreadFor(c, me.id)));
-    }
-    if (joined.length !== (doc.joined || []).length) { doc.joined = joined; await saveUser(doc); }
-    const dms = [];
-    for (const id of [...new Set(doc.conversations || [])].slice(-40)) {
-      const conv = await getConversation(id);
-      if (!conv || !conv.members.some(m => m.id === me.id)) continue;
-      const box = await read(K.dmMessages(id), { messages: [] }, 4000);
-      const visible = box.messages.filter(m => !m.privateTo || m.privateTo === me.id);
-      const last = visible.slice(-1)[0];
-      const readAt = doc.dmReads?.[id] || '';
-      dms.push({ ...(await dmView(conv, me)), last: last ? { content: last.deleted ? 'Message deleted' : clean(last.content, 90), at: last.createdAt, author: last.author?.name || '', ai: !!last.ai } : null,
-        unread: visible.filter(m => m.author?.id !== me.id && (!readAt || m.createdAt > readAt)).length });
-    }
-    dms.sort((a, b) => String(b.last?.at || '').localeCompare(String(a.last?.at || '')));
-    const notif = await read(K.notifications(me.id), { items: [] }, 4000);
-    const reminders = await read(K.reminders, { items: [] }, 4000);
+    const joined = [...new Set(doc.joined || [])];
+    const [index, notif, reminders, found, conversations] = await Promise.all([
+      readIndex(),
+      read(K.notifications(me.id), { items: [] }, 4000),
+      read(K.reminders, { items: [] }, 4000),
+      Promise.all(joined.map(async id => {
+        const c = await getCommunity(id);
+        return c?.members[me.id] ? { id, view: communityView(c, me.id, await unreadFor(c, me.id)) } : { id, gone: true };
+      })),
+      Promise.all([...new Set(doc.conversations || [])].slice(-40).map(async id => {
+        const conv = await getConversation(id);
+        if (!conv || !conv.members.some(m => m.id === me.id)) return null;
+        const box = await read(K.dmMessages(id), { messages: [] }, 4000);
+        const visible = box.messages.filter(m => !m.privateTo || m.privateTo === me.id);
+        const last = visible.slice(-1)[0];
+        const readAt = doc.dmReads?.[id] || '';
+        return { ...(await dmView(conv, me)), last: last ? { content: last.deleted ? 'Message deleted' : clean(last.content, 90), at: last.createdAt, author: last.author?.name || '', ai: !!last.ai } : null,
+          unread: visible.filter(m => m.author?.id !== me.id && (!readAt || m.createdAt > readAt)).length };
+      }))
+    ]);
+    const communities = found.filter(x => !x.gone).map(x => x.view);
+    const gone = new Set(found.filter(x => x.gone).map(x => x.id));
+    if (gone.size) await updateUser(me.id, d => { d.joined = (d.joined || []).filter(x => !gone.has(x)); });
+    const dms = conversations.filter(Boolean).sort((a, b) => String(b.last?.at || '').localeCompare(String(a.last?.at || '')));
     return {
-      me: { ...publicUser(me, statusOf(me.id)), settings: doc.settings, joined: joined.length, friendCount: doc.friends.length },
+      me: { ...publicUser(me, statusOf(me.id)), settings: doc.settings, joined: communities.length, friendCount: doc.friends.length },
       communities,
       dms,
       friends: doc.friends.map(f => publicUser(f, statusOf(f.id))).sort((a, b) => a.name.localeCompare(b.name)),
@@ -1192,11 +1216,14 @@ export function createCommunityService(deps) {
   async function userSearch(me, q) {
     const query = clean(q, 60).toLowerCase();
     if (query.length < 2) return [];
-    const dir = await loadDirectory();
-    const doc = await getUser(me.id);
+    const [first, doc] = await Promise.all([loadDirectory(), getUser(me.id)]);
+    const match = dir => [...dir.byId.values()].filter(u => u.id !== me.id && !doc.blocked.includes(u.id))
+      .filter(u => u.name.toLowerCase().includes(query) || u.email.includes(query));
+    let found = match(first);
+    if (!found.length) found = match(await freshDirectory());
     const friends = new Set(doc.friends.map(f => f.id));
-    return [...dir.byId.values()].filter(u => u.id !== me.id && !doc.blocked.includes(u.id))
-      .filter(u => u.name.toLowerCase().includes(query) || u.email.includes(query))
+    const starts = u => u.name.toLowerCase().startsWith(query) ? 0 : 1;
+    return found.sort((a, b) => starts(a) - starts(b) || a.name.localeCompare(b.name))
       .slice(0, 20).map(u => ({ ...publicUser(u, statusOf(u.id)), friend: friends.has(u.id),
         incoming: doc.incoming.some(x => x.id === u.id), outgoing: doc.outgoing.some(x => x.id === u.id) }));
   }
@@ -1235,57 +1262,93 @@ export function createCommunityService(deps) {
   }
 
   /* ---------- friends, notifications, settings ---------- */
+  const tell = (...args) => notify(...args).catch(error => console.error('[community] notification failed:', error?.message || error));
   async function friendRequest(me, targetId) {
     if (!rate(me.id, 'friend-request', 20, 3600e3)) throw httpError(429, 'Too many friend requests. Try again later.');
     const target = await resolveUser(targetId);
     if (!target || target.id === me.id) throw httpError(404, 'That Viora user was not found.');
-    const mine = await getUser(me.id), theirs = await getUser(target.id);
-    if (mine.blocked.includes(target.id) || theirs.blocked.includes(me.id)) throw httpError(403, 'You cannot send a friend request to this user.');
-    if (mine.friends.some(f => f.id === target.id)) return { ok: true, already: true };
-    if (!mine.outgoing.some(x => x.id === target.id)) mine.outgoing.push({ id: target.id, name: target.name, avatar: target.avatar, at: iso(now()) });
-    if (!theirs.incoming.some(x => x.id === me.id)) theirs.incoming.push({ id: me.id, name: me.name, avatar: me.avatar || '', at: iso(now()) });
-    await saveUser(mine); await saveUser(theirs);
-    await notify({ ...theirs, email: target.email }, 'friend_request', me.name + ' sent you a friend request.', { type: 'friends' });
-    emit([target.id], 'friend', { kind: 'request', user: publicUser(me) });
-    return { ok: true };
+    const result = await withUsers([me.id, target.id], async () => {
+      const [mine, theirs] = await Promise.all([getUser(me.id), getUser(target.id)]);
+      if (mine.blocked.includes(target.id) || theirs.blocked.includes(me.id)) throw httpError(403, 'You cannot send a friend request to this user.');
+      if (mine.friends.some(f => f.id === target.id) && theirs.friends.some(f => f.id === me.id)) return { ok: true, already: true };
+      // They already asked you: adding them back makes you friends.
+      if (mine.incoming.some(x => x.id === target.id) || mine.friends.some(f => f.id === target.id)) {
+        await befriend(me, mine, theirs, target);
+        return { ok: true, accepted: true };
+      }
+      if (!mine.outgoing.some(x => x.id === target.id)) mine.outgoing.push({ id: target.id, name: target.name, avatar: target.avatar, at: iso(now()) });
+      if (!theirs.incoming.some(x => x.id === me.id)) theirs.incoming.push({ id: me.id, name: me.name, avatar: me.avatar || '', at: iso(now()) });
+      await Promise.all([saveUser(mine), saveUser(theirs)]);
+      return { ok: true, sent: true, theirs };
+    });
+    if (result.sent) {
+      emit([target.id], 'friend', { kind: 'request', user: publicUser(me) });
+      await tell({ ...result.theirs, email: target.email }, 'friend_request', me.name + ' sent you a friend request.', { type: 'friends' });
+      return { ok: true };
+    }
+    if (result.accepted) emit([target.id], 'friend', { kind: 'accepted', user: publicUser(me) });
+    return result;
+  }
+  /* Call only while holding both users' locks. */
+  async function befriend(me, mine, theirs, other) {
+    const them = theirs.id;
+    mine.incoming = mine.incoming.filter(x => x.id !== them); mine.outgoing = mine.outgoing.filter(x => x.id !== them);
+    theirs.incoming = theirs.incoming.filter(x => x.id !== me.id); theirs.outgoing = theirs.outgoing.filter(x => x.id !== me.id);
+    if (!mine.friends.some(f => f.id === them)) mine.friends.push({ id: them, name: other?.name || theirs.name, avatar: other?.avatar || theirs.avatar || '', since: iso(now()) });
+    if (!theirs.friends.some(f => f.id === me.id)) theirs.friends.push({ id: me.id, name: me.name, avatar: me.avatar || '', since: iso(now()) });
+    await Promise.all([saveUser(mine), saveUser(theirs)]);
   }
   async function acceptRequest(me, requesterId) {
-    const mine = await getUser(me.id), theirs = await getUser(requesterId);
-    const incoming = mine.incoming.find(x => x.id === requesterId);
-    if (!incoming) throw httpError(404, 'Friend request not found.');
-    mine.incoming = mine.incoming.filter(x => x.id !== requesterId);
-    theirs.outgoing = theirs.outgoing.filter(x => x.id !== me.id);
-    if (!mine.friends.some(f => f.id === requesterId)) mine.friends.push({ id: theirs.id, name: theirs.name, avatar: theirs.avatar || '', since: iso(now()) });
-    if (!theirs.friends.some(f => f.id === me.id)) theirs.friends.push({ id: me.id, name: mine.name, avatar: mine.avatar || '', since: iso(now()) });
-    await saveUser(mine); await saveUser(theirs);
     const target = await resolveUser(requesterId);
-    await notify({ ...theirs, email: target?.email || '' }, 'friend_accepted', me.name + ' accepted your friend request.', { type: 'friends' });
+    const theirs = await withUsers([me.id, requesterId], async () => {
+      const [mine, theirs] = await Promise.all([getUser(me.id), getUser(requesterId)]);
+      // Already friends on one side means an earlier save stopped halfway: finish it.
+      if (!mine.incoming.some(x => x.id === requesterId) && !mine.friends.some(f => f.id === requesterId)) throw httpError(404, 'Friend request not found.');
+      if (mine.blocked.includes(requesterId) || theirs.blocked.includes(me.id)) throw httpError(403, 'You cannot add this user.');
+      await befriend(me, mine, theirs, target);
+      return theirs;
+    });
     emit([requesterId], 'friend', { kind: 'accepted', user: publicUser(me) });
+    await tell({ ...theirs, email: target?.email || '' }, 'friend_accepted', me.name + ' accepted your friend request.', { type: 'friends' });
+    return { ok: true };
+  }
+  async function declineRequest(me, requesterId) {
+    await withUsers([me.id, requesterId], async () => {
+      const [mine, theirs] = await Promise.all([getUser(me.id), getUser(requesterId)]);
+      mine.incoming = mine.incoming.filter(x => x.id !== requesterId);
+      theirs.outgoing = theirs.outgoing.filter(x => x.id !== me.id);
+      await Promise.all([saveUser(mine), saveUser(theirs)]);
+    });
     return { ok: true };
   }
   async function removeFriend(me, otherId) {
-    const mine = await getUser(me.id), theirs = await getUser(otherId);
-    mine.friends = mine.friends.filter(f => f.id !== otherId);
-    theirs.friends = theirs.friends.filter(f => f.id !== me.id);
-    await saveUser(mine); await saveUser(theirs);
+    await withUsers([me.id, otherId], async () => {
+      const [mine, theirs] = await Promise.all([getUser(me.id), getUser(otherId)]);
+      mine.friends = mine.friends.filter(f => f.id !== otherId);
+      theirs.friends = theirs.friends.filter(f => f.id !== me.id);
+      await Promise.all([saveUser(mine), saveUser(theirs)]);
+    });
     emit([otherId], 'friend', { kind: 'removed', user: publicUser(me) });
     return { ok: true };
   }
   async function blockUser(me, otherId) {
     if (!/^[a-f0-9]{24}$/i.test(String(otherId)) || otherId === me.id) throw httpError(400, 'You cannot block this user.');
     if (!rate(me.id, 'block', 30, 3600e3)) throw httpError(429, 'Too many block actions. Try again later.');
-    const mine = await getUser(me.id), theirs = await getUser(otherId);
-    if (!mine.blocked.includes(otherId)) mine.blocked.push(otherId);
-    mine.friends = mine.friends.filter(f => f.id !== otherId);
-    mine.incoming = mine.incoming.filter(f => f.id !== otherId);
-    mine.outgoing = mine.outgoing.filter(f => f.id !== otherId);
-    theirs.friends = theirs.friends.filter(f => f.id !== me.id);
-    if (!theirs.blocked.includes(me.id)) { /* keep their list untouched */ }
-    await saveUser(mine); await saveUser(theirs);
+    await withUsers([me.id, otherId], async () => {
+      const [mine, theirs] = await Promise.all([getUser(me.id), getUser(otherId)]);
+      if (!mine.blocked.includes(otherId)) mine.blocked.push(otherId);
+      for (const key of ['friends', 'incoming', 'outgoing']) {
+        mine[key] = mine[key].filter(f => f.id !== otherId);
+        theirs[key] = theirs[key].filter(f => f.id !== me.id);
+      }
+      await Promise.all([saveUser(mine), saveUser(theirs)]);
+    });
+    emit([otherId], 'friend', { kind: 'removed', user: publicUser(me) });
     return { ok: true };
   }
 
   async function settings(me, body) {
+    return withUsers([me.id], async () => {
     const doc = await getUser(me.id);
     if (body.notifications && typeof body.notifications === 'object') {
       for (const key of Object.keys(doc.settings.notifications)) if (typeof body.notifications[key] === 'boolean') doc.settings.notifications[key] = body.notifications[key];
@@ -1293,6 +1356,7 @@ export function createCommunityService(deps) {
     if (['online', 'away', 'offline'].includes(body.presence)) { doc.settings.presence = body.presence; touch(me.id, body.presence); }
     await saveUser(doc);
     return doc.settings;
+    });
   }
 
   /* ---------- SSE ---------- */
@@ -1354,10 +1418,12 @@ export function createCommunityService(deps) {
       if (method === 'GET' && path === API + '/search') return json(res, 200, { results: await globalSearch(me, u.searchParams.get('q') || '') });
       if (method === 'GET' && path === API + '/notifications') { const box = await read(K.notifications(me.id), { items: [] }, 2000); return json(res, 200, { items: box.items, unread: box.items.filter(x => !x.read).length }); }
       if (method === 'POST' && path === API + '/notifications/read') {
-        const box = await read(K.notifications(me.id), { items: [] }, 2000);
         const ids = Array.isArray(body.ids) ? body.ids : null;
-        box.items = box.items.map(item => (!ids || ids.includes(item.id) ? { ...item, read: true } : item));
-        await write(K.notifications(me.id), box, 2000);
+        const box = await withLock(K.notifications(me.id), async () => {
+          const box = await read(K.notifications(me.id), { items: [] }, 2000);
+          box.items = box.items.map(item => (!ids || ids.includes(item.id) ? { ...item, read: true } : item));
+          return write(K.notifications(me.id), box, 2000);
+        });
         return json(res, 200, { ok: true, unread: box.items.filter(x => !x.read).length });
       }
       if (method === 'PATCH' && path === API + '/settings') return json(res, 200, { settings: await settings(me, body) });
@@ -1398,7 +1464,7 @@ export function createCommunityService(deps) {
         if (method === 'POST' && parts[2] === 'leave') {
           if (c.ownerId === me.id) return json(res, 409, { error: 'The owner cannot leave. Transfer ownership or delete the community first.' });
           delete c.members[me.id]; await saveCommunity(c);
-          const doc = await getUser(me.id); doc.joined = (doc.joined || []).filter(x => x !== id); await saveUser(doc);
+          await updateUser(me.id, doc => { doc.joined = (doc.joined || []).filter(x => x !== id); });
           const index = await readIndex(); const meta = index.communities.find(x => x.id === id);
           if (meta) { meta.memberCount = Object.keys(c.members).length; await saveIndex(index); }
           emit([me.id], 'community-leave', { communityId: id });
@@ -1425,7 +1491,7 @@ export function createCommunityService(deps) {
           index.communities = index.communities.filter(x => x.id !== id); await saveIndex(index);
           const channelIds = c.channels.map(ch => ch.id);
           for (const memberId of Object.keys(c.members)) {
-            const doc = await getUser(memberId); doc.joined = (doc.joined || []).filter(x => x !== id); await saveUser(doc);
+            await updateUser(memberId, doc => { doc.joined = (doc.joined || []).filter(x => x !== id); });
             emit([memberId], 'community-delete', { communityId: id });
           }
           c.deleted = true; c.deletedAt = iso(now()); c.members = {}; c.channels = [];
@@ -1479,7 +1545,7 @@ export function createCommunityService(deps) {
           if (method === 'DELETE') {
             if (!canManage(c, me.id) || RANK[c.members[me.id].role] <= RANK[member.role] || member.role === 'owner') return json(res, 403, { error: 'You cannot remove this member.' });
             delete c.members[member.id]; await saveCommunity(c);
-            const doc = await getUser(member.id); doc.joined = (doc.joined || []).filter(x => x !== c.id); await saveUser(doc);
+            await updateUser(member.id, doc => { doc.joined = (doc.joined || []).filter(x => x !== c.id); });
             const index = await readIndex(); const meta = index.communities.find(x => x.id === c.id); if (meta) { meta.memberCount = Object.keys(c.members).length; await saveIndex(index); }
             emit([member.id], 'community-kick', { communityId: c.id });
             return json(res, 200, { ok: true });
@@ -1576,7 +1642,7 @@ export function createCommunityService(deps) {
           const target = await resolveUser(nextId); if (!target) return json(res, 404, { error: 'User not found.' });
           if (!conv.members.some(m => m.id === nextId)) conv.members.push({ id: nextId, name: target.name, avatar: target.avatar || '' });
           await saveConversation(conv);
-          const theirs = await getUser(nextId); theirs.conversations = unique([...(theirs.conversations || []), conv.id]); await saveUser(theirs);
+          await updateUser(nextId, doc => { doc.conversations = unique([...(doc.conversations || []), conv.id]); });
           for (const member of conv.members) emit([member.id], 'dm', { conversation: await dmView(conv, member.id) });
           return json(res, 200, { conversation: await dmView(conv, me.id) });
         }
@@ -1584,19 +1650,13 @@ export function createCommunityService(deps) {
       if (method === 'POST' && path === API + '/friends/requests') return json(res, 200, await friendRequest(me, String(body.userId || '')));
       if (parts[0] === 'friends' && parts[1] === 'requests' && parts[2]) {
         if (method === 'POST' && parts[3] === 'accept') return json(res, 200, await acceptRequest(me, parts[2]));
-        if (method === 'POST' && parts[3] === 'decline') {
-          const mine = await getUser(me.id), theirs = await getUser(parts[2]);
-          mine.incoming = mine.incoming.filter(x => x.id !== parts[2]);
-          theirs.outgoing = theirs.outgoing.filter(x => x.id !== me.id);
-          await saveUser(mine); await saveUser(theirs);
-          return json(res, 200, { ok: true });
-        }
+        if (method === 'POST' && parts[3] === 'decline') return json(res, 200, await declineRequest(me, parts[2]));
       }
       if (parts[0] === 'friends' && parts[1] && method === 'DELETE') return json(res, 200, await removeFriend(me, parts[1]));
       if (parts[0] === 'block' && parts[1]) {
         if (method === 'POST') return json(res, 200, await blockUser(me, parts[1]));
         if (method === 'DELETE') {
-          const doc = await getUser(me.id); doc.blocked = doc.blocked.filter(id => id !== parts[1]); await saveUser(doc);
+          await updateUser(me.id, doc => { doc.blocked = doc.blocked.filter(id => id !== parts[1]); });
           return json(res, 200, { ok: true });
         }
       }
@@ -1617,6 +1677,7 @@ export function createCommunityService(deps) {
     handle, bootstrap, tick, drainAI,
     start() {
       if (timer) return;
+      if (b2Ready()) refreshDirectory(); // so the first friend search is instant
       timer = setInterval(() => tick().catch(() => {}), 30e3); timer.unref?.();
       heartbeat = setInterval(() => {
         const dead = [];
