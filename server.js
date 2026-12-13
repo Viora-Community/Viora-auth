@@ -3049,12 +3049,19 @@ http.createServer(async (req, res) => {
       let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid profile update.' }); }
       const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
       if (!name) return json(res, 400, { error: 'Enter a display name.' });
+      const hasBio = Object.prototype.hasOwnProperty.call(body, 'bio');
+      const bio = hasBio ? (typeof body.bio === 'string' ? body.bio.trim().slice(0, 280) : '') : '';
+      const hasPicture = Object.prototype.hasOwnProperty.call(body, 'picture');
+      const picture = hasPicture ? (typeof body.picture === 'string' ? body.picture.trim() : '') : '';
+      if (hasPicture && picture && !/^https:\/\/[^\s]{8,500}$/i.test(picture)) return json(res, 400, { error: 'The profile photo must be an uploaded image link.' });
       try {
         return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email), record = await getJson(key);
         if (!record || record.status === 'suspended') return json(res, 404, { error: 'Account not found.' });
-        await putJson(key, { ...record, name, profileUpdatedAt: new Date().toISOString() });
-        return json(res, 200, { ok: true, name });
+        const next = { ...record, name, ...(hasBio ? { bio } : {}), ...(hasPicture ? { picture, pictureRemoved: picture === '' } : {}), profileUpdatedAt: new Date().toISOString() };
+        await putJson(key, next);
+        try { community.invalidateDirectory?.(); } catch {}
+        return json(res, 200, { ok: true, name: next.name || '', bio: next.bio || '', picture: next.picture || '', pictureRemoved: !!next.pictureRemoved });
         });
       } catch {
         return json(res, 503, { error: 'Your profile could not be saved. Please try again.' });
@@ -3167,8 +3174,14 @@ http.createServer(async (req, res) => {
       const o = unsign(bearer || u.searchParams.get('token'));
       const valid = !!(o && o.email && await accountAllowed(o.email, o.accountId || null, o.sv || 0));
       if (valid) void recordSeen(o.email, clientIp(req));
+      let account = null;
+      if (valid && b2Ready()) { try { account = await getJson(userKey(normEmail(o.email))); } catch {} }
+      const name = account?.name || o?.name || '';
+      const picture = account && Object.prototype.hasOwnProperty.call(account, 'picture') ? account.picture : (o?.picture || '');
+      const bio = account?.bio || '';
+      const pictureRemoved = !!account?.pictureRemoved;
       res.writeHead(valid ? 200 : 401, { 'Content-Type': 'application/json', ...cors() });
-      return res.end(JSON.stringify(valid ? { email: o.email, name: o.name, picture: o.picture } : { error: 'invalid' }));
+      return res.end(JSON.stringify(valid ? { email: o.email, name, picture, pictureBase: o?.picture || '', bio, pictureRemoved } : { error: 'invalid' }));
     }
 
     res.writeHead(200, { 'Content-Type': 'text/plain' });

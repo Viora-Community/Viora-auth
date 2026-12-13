@@ -203,11 +203,13 @@ export function createCommunityService(deps) {
       profiles.set(email, { record, until: now() + 60e3 });
     } catch {}
     const name = clean(record?.name || user?.name || nameFallback(email), LIMITS.name) || nameFallback(email);
-    const avatar = clean(record?.picture || user?.picture || '', 500);
-    return { id, email, name, avatar };
+    const picture = record && Object.prototype.hasOwnProperty.call(record, 'picture') ? record.picture : (user?.picture || '');
+    const avatar = clean(picture, 500);
+    const bio = clean(record?.bio || '', 280);
+    return { id, email, name, bio, avatar, pictureRemoved: !!record?.pictureRemoved };
   }
   function publicUser(user, status) {
-    return { id: user.id, name: user.name, avatar: user.avatar || '', ...(status ? { status } : {}) };
+    return { id: user.id, name: user.name, bio: user.bio || '', avatar: user.avatar || '', pictureRemoved: !!user.pictureRemoved, ...(status ? { status } : {}) };
   }
   let directoryLoad = null;
   function refreshDirectory() {
@@ -219,7 +221,7 @@ export function createCommunityService(deps) {
           if (!row?.email) continue;
           const email = normEmail(row.email);
           const id = uidOf(email);
-          const entry = { id, email, name: clean(row.name || nameFallback(email), LIMITS.name), avatar: clean(row.picture || '', 500) };
+          const entry = { id, email, name: clean(row.name || nameFallback(email), LIMITS.name), bio: clean(row.bio || '', 280), avatar: clean(row.picture || '', 500), pictureRemoved: !!row.pictureRemoved };
           byId.set(id, entry); byEmail.set(email, entry);
         }
         directory.at = now(); directory.byId = byId; directory.byEmail = byEmail;
@@ -1685,6 +1687,7 @@ export function createCommunityService(deps) {
 
   return {
     handle, bootstrap, tick, drainAI,
+    invalidateDirectory: () => { directory.at = 0; },
     start() {
       if (timer) return;
       if (b2Ready()) refreshDirectory(); // so the first friend search is instant

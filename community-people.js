@@ -20,6 +20,6 @@ export function createPeopleList({ listKeys, getJson, now = () => Date.now(), ma
       }));
     }
     return [...cache.values()].map(x => x.row).filter(row => row?.email && row.status !== 'suspended')
-      .map(row => ({ email: row.email, name: row.name || '', picture: row.picture || '' }));
+      .map(row => ({ email: row.email, name: row.name || '', bio: row.bio || '', picture: row.picture || '', pictureRemoved: !!row.pictureRemoved }));
   };
 }
