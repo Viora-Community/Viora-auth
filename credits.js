@@ -135,7 +135,8 @@ function cleanState(raw, email, nowIso) {
     windowStart: typeof s.windowStart === 'string' ? s.windowStart : null,
     resetAt: typeof s.resetAt === 'string' && Number.isFinite(Date.parse(s.resetAt)) ? s.resetAt : null,
     ledger: Array.isArray(s.ledger) ? s.ledger.slice(-LEDGER_LIMIT) : [],
-    requests: s.requests && typeof s.requests === 'object' ? s.requests : {}
+    requests: s.requests && typeof s.requests === 'object' ? s.requests : {},
+    purchases: Array.isArray(s.purchases) ? s.purchases : []
   };
 }
 
@@ -311,6 +312,29 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
     });
   }
 
+  /** Whether this shop purchase was already applied, so a retry is never charged again. */
+  async function hasPurchase(email, requestId) {
+    return (await load(email)).purchases.includes(requestId);
+  }
+
+  /** Adds credits bought in the shop. They are bonus credits: they never expire. Safe to repeat with one request id. */
+  async function purchase(email, { amount, requestId, note = '' } = {}) {
+    if (!intIn(amount, 1, MAX_CREDIT_CHANGE)) throw new CreditError(400, 'invalid_amount', 'That credit amount is not valid.');
+    return withLock(email, async () => {
+      const config = await getConfig();
+      const t = now(), iso = new Date(t).toISOString();
+      const state = await load(email);
+      applyWindow(state, config, t);
+      if (!state.purchases.includes(requestId)) {
+        state.purchases = [...state.purchases, requestId].slice(-REQUEST_MEMORY_MAX);
+        state.bonus += amount;
+        pushLedger(state, { at: iso, type: 'purchase', amount, requestId, note: cleanReason(note) }, config);
+        await save(state);
+      }
+      return view(state, config, { includeLedger: 0 });
+    });
+  }
+
   /** Administrator changes. Each returns { before, after } views. */
   async function adminChange(email, action, { amount, allowance, clearBonus = false, reason = '', actor = '' } = {}) {
     const config = await getConfig();
@@ -373,5 +397,5 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
     });
   }
 
-  return { ready, getConfig, saveConfig, status, reserve, refund, adminChange, peek, settleOnClose, withLock, chatCost: body => getConfig().then(c => chatCost(body, c)) };
+  return { ready, getConfig, saveConfig, status, reserve, refund, hasPurchase, purchase, adminChange, peek, settleOnClose, withLock, chatCost: body => getConfig().then(c => chatCost(body, c)) };
 }

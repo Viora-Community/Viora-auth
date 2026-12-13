@@ -353,3 +353,11 @@ level:` rule, the server does not add a second copy of the guide; the budget and
 ## Keep-awake
 
 On Render, the server visits its own address and sends the Flash model a one-word message every 3 minutes, so neither goes to sleep when nobody is using Viora. Nothing is saved. Render supplies `RENDER_EXTERNAL_URL` automatically (elsewhere, set `KEEP_AWAKE_URL`). Set `KEEP_AWAKE=off` to turn it off.
+
+## Shop (`shop.js`)
+
+Viora Points buy themes, chat wallpapers, bubble styles, fonts and credit packs (bonus credits that never expire).
+Prices live only on the server. Routes (Bearer token): `GET /api/shop`, `POST /api/shop/buy` with `{ itemId, requestId }`
+(`requestId` is required for credit packs, so a retry is not charged twice) and `POST /api/shop/equip` with
+`{ kind, itemId }`. Characters and accessories are retired: points spent on them are returned once, the first time the
+account's shop is read. State stays in `customize/<sha256 of email>.json`.
