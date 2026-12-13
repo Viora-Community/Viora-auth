@@ -2987,7 +2987,7 @@ http.createServer(async (req, res) => {
       }
     }
 
-    // Characters & Themes: the browser sends an item id, never a price or a balance. The server checks both.
+    // Themes & rewards: the browser sends an item id, never a price or a balance. The server checks both.
     if (u.pathname === '/api/customize' || u.pathname === '/api/customize/buy' || u.pathname === '/api/customize/equip') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
@@ -3007,8 +3007,8 @@ http.createServer(async (req, res) => {
           await writeAdminAudit(email, 'customize_purchased', email, 'success', { itemId, name: item?.name || null, price: item?.price ?? null, rarity: item?.rarity || null });
           return json(res, 200, result);
         }
-        const result = await customize.equip(email, { kind: body.kind, itemId: body.itemId ?? null, slot: body.slot ?? null });
-        await writeAdminAudit(email, 'customize_equipped', email, 'success', { kind: body.kind || null, itemId: body.itemId ?? null, slot: body.slot ?? null });
+        const result = await customize.equip(email, { kind: body.kind, itemId: body.itemId ?? null });
+        await writeAdminAudit(email, 'customize_equipped', email, 'success', { kind: body.kind || null, itemId: body.itemId ?? null });
         return json(res, 200, result);
       } catch (error) {
         if (error instanceof CustomizeError) return json(res, error.status, { error: error.message, code: error.code, ...(error.extra || {}) });

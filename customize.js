@@ -1,7 +1,7 @@
-/* Viora Characters & Themes: the shop catalog and each account's collection.
+/* Viora Themes & rewards: the shop catalog and each account's collection.
 
    Storage
-   - customize/<sha256(email)>.json   owned characters, accessories and themes, plus what is equipped
+   - customize/<sha256(email)>.json   owned themes, chat bubbles, wallpapers and fonts, plus what is applied
 
    Trust
    Prices, rarity and ownership live only on the server. The browser sends an item id; this module looks up the
@@ -9,100 +9,34 @@
    lock. A browser cannot set a balance, a price or an owned item.
 
    Idempotency
-   Buying an owned item is refused (409) before any points move, so a retry can never charge twice. Equipping is
-   free and only accepts items the account already owns.
+   Buying an owned item is refused (409) before any points move, so a retry can never charge twice. Applying is
+   free and only accepts items the account already owns. "Reset" goes back to the original look and keeps
+   everything that was bought.
 
-   Free defaults
-   Every account owns and can equip the Nova character and the Classic theme. Accessories start unequipped. */
+   Retired items
+   Characters and accessories are no longer sold. The first time an account that bought some is read, their full
+   price goes back to its Viora Points, once. */
 import crypto from 'node:crypto';
 
 export const CUSTOMIZE_PREFIX = 'customize/';
-export const CUSTOMIZE_VERSION = 1;
-export const DEFAULT_CHARACTER = 'nova';
-export const FREE_THEME = null;
+export const CUSTOMIZE_VERSION = 2;
 
 export const customizeKey = email => CUSTOMIZE_PREFIX + crypto.createHash('sha256').update(String(email || '').trim().toLowerCase()).digest('hex') + '.json';
 
-export const CATEGORIES = [
-  { id: 'future', label: 'Futuristic' },
-  { id: 'robots', label: 'Robots & androids' },
-  { id: 'cute', label: 'Cute' },
-  { id: 'fantasy', label: 'Fantasy' },
-  { id: 'scifi', label: 'Sci-fi' },
-  { id: 'legendary', label: 'Exclusive & legendary' }
-];
+/* What the retired items cost, so they can be refunded. */
+export const RETIRED_PRICES = {
+  pulse: 120, orbit: 300, bolt: 60, kilo: 150, vega: 340, momo: 50, bibi: 130, poppy: 280, aria: 140, fable: 320,
+  drake: 600, echo: 160, rift: 360, zenith: 650, aurora: 700, oni: 750, infinity: 900,
+  cap: 30, crown: 200, shades: 40, visor: 90, buds: 60, studio: 110, halfmask: 50, onimask: 180, bob: 40, flamehair: 150,
+  hoodie: 50, royal: 220, armor: 190, pixie: 120, pack: 140, boots: 90, cyberwings: 350, glow: 80, plasma: 260,
+  sparkles: 90, orbitrings: 240, sunsetbg: 70, nebula: 200
+};
 
-export const SLOTS = [
-  { id: 'hat', label: 'Hats & caps' },
-  { id: 'glasses', label: 'Glasses' },
-  { id: 'headphones', label: 'Headphones' },
-  { id: 'mask', label: 'Masks' },
-  { id: 'hair', label: 'Hairstyles' },
-  { id: 'outfit', label: 'Clothing' },
-  { id: 'wings', label: 'Wings' },
-  { id: 'back', label: 'Back gear' },
-  { id: 'shoes', label: 'Shoes' },
-  { id: 'aura', label: 'Auras' },
-  { id: 'effect', label: 'Effects' },
-  { id: 'background', label: 'Backgrounds' }
-];
-
-const character = (id, name, category, rarity, price, description, art, extra = {}) => ({
-  id, name, kind: 'characters', category, rarity, price, description, art, ...extra
-});
-const accessory = (id, name, slot, rarity, price, description, art, extra = {}) => ({
-  id, name, kind: 'accessories', category: slot, slot, rarity, price, description, art, ...extra
-});
 const theme = (id, name, rarity, price, description, vars, extra = {}) => ({
-  id, name, kind: 'themes', category: 'themes', rarity, price, description, vars, ...extra
+  id, name, kind: 'themes', rarity, price, description, vars, ...extra
 });
-
-export const CHARACTERS = [
-  character('nova', 'Nova', 'future', 'Common', 0, 'The first Viora companion. A calm guide with a violet glow.', { species: 'human', skin: '#f3c9a6', hair: '#3b2a66', hairStyle: 'bob', outfit: '#6b5bff', outfitStyle: 'jacket', eyes: '#7a58ff', accent: '#8b6bff', face: 'smile' }),
-  character('pulse', 'Pulse', 'future', 'Rare', 120, 'A neon runner who thinks at the speed of the city grid.', { species: 'human', skin: '#c98d6b', hair: '#00e5ff', hairStyle: 'spiky', outfit: '#0f2740', outfitStyle: 'suit', eyes: '#00e5ff', accent: '#00c2ff', face: 'grin' }),
-  character('orbit', 'Orbit', 'future', 'Epic', 300, 'A quiet explorer built for long trips between worlds.', { species: 'human', skin: '#e8b894', hair: '#c0c8ff', hairStyle: 'long', outfit: '#2a2f6b', outfitStyle: 'armor', eyes: '#9db4ff', accent: '#7f9bff', face: 'calm' }, { featured: true }),
-  character('bolt', 'Bolt', 'robots', 'Common', 60, 'A small helper bot with a bright antenna and a big heart.', { species: 'robot', skin: '#b8c2d6', hair: '#7d89a3', hairStyle: 'none', outfit: '#4a5568', outfitStyle: 'armor', eyes: '#6ee7ff', accent: '#6ee7ff', face: 'grin', extra: 'antenna' }),
-  character('kilo', 'Kilo', 'robots', 'Rare', 150, 'A chrome android that keeps every promise and every file.', { species: 'robot', skin: '#cfd6e4', hair: '#9aa6bd', hairStyle: 'none', outfit: '#5b6bff', outfitStyle: 'armor', eyes: '#ff5bd0', accent: '#ff5bd0', face: 'calm', extra: 'antenna' }),
-  character('vega', 'Vega', 'robots', 'Epic', 340, 'A heavy mech with a soft voice and a strong shield.', { species: 'robot', skin: '#9aa6bd', hair: '#697386', hairStyle: 'none', outfit: '#2f3b55', outfitStyle: 'armor', eyes: '#ffb454', accent: '#ffb454', face: 'grin', extra: 'horns' }, { featured: true }),
-  character('momo', 'Momo', 'cute', 'Common', 50, 'A pink cat who brings snacks and good ideas.', { species: 'cat', skin: '#ffd6e7', hair: '#ff9ec4', hairStyle: 'bun', outfit: '#ff7eb6', outfitStyle: 'hoodie', eyes: '#7a3b5a', accent: '#ff7eb6', face: 'smile', extra: 'ears' }),
-  character('bibi', 'Bibi', 'cute', 'Rare', 130, 'A soft bunny with a love for stories and warm tea.', { species: 'bunny', skin: '#fff0f5', hair: '#c7b3ff', hairStyle: 'long', outfit: '#b39dff', outfitStyle: 'dress', eyes: '#6b4fbb', accent: '#b39dff', face: 'smile', extra: 'ears' }),
-  character('poppy', 'Poppy', 'cute', 'Epic', 280, 'A brave little bear in a bright orange hoodie.', { species: 'bear', skin: '#e8b78a', hair: '#8a5a3b', hairStyle: 'short', outfit: '#ffb454', outfitStyle: 'hoodie', eyes: '#5a3b2a', accent: '#ffb454', face: 'grin', extra: 'ears' }),
-  character('aria', 'Aria', 'fantasy', 'Rare', 140, 'A forest elf who listens to trees and remembers their names.', { species: 'elf', skin: '#f1c9a5', hair: '#a8e6cf', hairStyle: 'long', outfit: '#2f7a67', outfitStyle: 'robe', eyes: '#3ba58a', accent: '#4fd1b0', face: 'calm', extra: 'ears' }),
-  character('fable', 'Fable', 'fantasy', 'Epic', 320, 'A mage who keeps spells in the margins of old books.', { species: 'mage', skin: '#e8b894', hair: '#f2f2ff', hairStyle: 'long', outfit: '#6b4fbb', outfitStyle: 'robe', eyes: '#b39dff', accent: '#b39dff', face: 'smile', extra: 'halo' }),
-  character('drake', 'Drake', 'fantasy', 'Legendary', 600, 'A young dragon with a hoard of helpful facts.', { species: 'dragon', skin: '#7ed9a0', hair: '#2f7a67', hairStyle: 'none', outfit: '#1f4d3f', outfitStyle: 'armor', eyes: '#ffd166', accent: '#7ed9a0', face: 'grin', extra: 'horns' }, { featured: true }),
-  character('echo', 'Echo', 'scifi', 'Rare', 160, 'A visitor from a quiet moon who repeats only what matters.', { species: 'alien', skin: '#a6f0e0', hair: '#3b7a8a', hairStyle: 'none', outfit: '#1c4b66', outfitStyle: 'suit', eyes: '#0b2b3a', accent: '#5eead4', face: 'calm', extra: 'antenna' }),
-  character('rift', 'Rift', 'scifi', 'Epic', 360, 'A time traveller who always arrives one minute early.', { species: 'human', skin: '#d9a27f', hair: '#5b3bff', hairStyle: 'spiky', outfit: '#1b1440', outfitStyle: 'jacket', eyes: '#9d7bff', accent: '#7c5cff', face: 'calm' }),
-  character('zenith', 'Zenith', 'scifi', 'Legendary', 650, 'A cosmic guardian made of starlight and old code.', { species: 'cosmic', skin: '#c7d2fe', hair: '#818cf8', hairStyle: 'long', outfit: '#1e1b4b', outfitStyle: 'armor', eyes: '#e0e7ff', accent: '#818cf8', face: 'calm', extra: 'halo' }),
-  character('aurora', 'Aurora', 'legendary', 'Legendary', 700, 'A light spirit that paints the sky when you have a good idea.', { species: 'spirit', skin: '#d9fff4', hair: '#7ef0d0', hairStyle: 'long', outfit: '#0f766e', outfitStyle: 'robe', eyes: '#34d399', accent: '#5eead4', face: 'smile', extra: 'halo' }, { featured: true }),
-  character('oni', 'Oni', 'legendary', 'Legendary', 750, 'A cyber samurai with a red mask and a strict code.', { species: 'samurai', skin: '#e8b894', hair: '#1b1b2b', hairStyle: 'spiky', outfit: '#3a1020', outfitStyle: 'armor', eyes: '#ff4d6d', accent: '#ff4d6d', face: 'grin', extra: 'horns' }, { limited: true }),
-  character('infinity', 'Infinity', 'legendary', 'Legendary', 900, 'A galaxy guardian from the edge of the Viora universe.', { species: 'cosmic', skin: '#c4b5fd', hair: '#f0abfc', hairStyle: 'long', outfit: '#2e1065', outfitStyle: 'robe', eyes: '#f5d0fe', accent: '#e879f9', face: 'calm', extra: 'halo' }, { featured: true, limited: true })
-];
-
-export const ACCESSORIES = [
-  accessory('cap', 'Viora Cap', 'hat', 'Common', 30, 'A soft violet cap with the Viora mark.', { style: 'cap', color: '#6b5bff', color2: '#c7b3ff' }),
-  accessory('crown', 'Star Crown', 'hat', 'Epic', 200, 'A floating crown for the ruler of the chat.', { style: 'crown', color: '#ffd166', color2: '#fff2b3' }),
-  accessory('shades', 'Night Shades', 'glasses', 'Common', 40, 'Cool black glasses that hide your next question.', { style: 'shades', color: '#15151f', color2: '#6ee7ff' }),
-  accessory('visor', 'Pulse Visor', 'glasses', 'Rare', 90, 'A glowing visor that reads the room in numbers.', { style: 'visor', color: '#00e5ff', color2: '#0f2740' }),
-  accessory('buds', 'Neon Buds', 'headphones', 'Rare', 60, 'Tiny wireless buds with a pink light.', { style: 'buds', color: '#ff7eb6', color2: '#ffd6e7' }),
-  accessory('studio', 'Studio Headset', 'headphones', 'Epic', 110, 'Big studio headphones for deep focus.', { style: 'studio', color: '#b39dff', color2: '#1b1440' }),
-  accessory('halfmask', 'Half Mask', 'mask', 'Common', 50, 'A light silver mask for mystery and dust.', { style: 'half', color: '#c0c8d8', color2: '#7d89a3' }),
-  accessory('onimask', 'Oni Mask', 'mask', 'Epic', 180, 'A red mask with white tusks and a serious stare.', { style: 'oni', color: '#ff4d6d', color2: '#fff0f5' }),
-  accessory('bob', 'Cloud Bob', 'hair', 'Common', 40, 'A soft lavender bob that stays perfect all day.', { style: 'bob', color: '#c7b3ff', color2: '#8b6bff' }),
-  accessory('flamehair', 'Flame Hair', 'hair', 'Epic', 150, 'Hair that burns bright orange, but never hot.', { style: 'flame', color: '#ff7a45', color2: '#ffd166' }),
-  accessory('hoodie', 'Creator Hoodie', 'outfit', 'Common', 50, 'A comfy violet hoodie for long sessions.', { style: 'hoodie', color: '#6b5bff', color2: '#c7b3ff' }),
-  accessory('royal', 'Royal Coat', 'outfit', 'Epic', 220, 'A gold-trimmed coat for special occasions.', { style: 'royal', color: '#b8860b', color2: '#fff2b3' }),
-  accessory('armor', 'Nova Armor', 'outfit', 'Epic', 190, 'A light chest plate with a bright energy core.', { style: 'armor', color: '#c0c8d8', color2: '#6ee7ff' }),
-  accessory('pixie', 'Pixie Wings', 'wings', 'Rare', 120, 'Small glowing wings that hum when you are happy.', { style: 'pixie', color: '#a6f0e0', color2: '#5eead4' }),
-  accessory('pack', 'Orbit Pack', 'back', 'Rare', 140, 'A little space pack with two bright thrusters.', { style: 'pack', color: '#6b5bff', color2: '#00e2ff' }),
-  accessory('boots', 'Comet Boots', 'shoes', 'Rare', 90, 'Chunky boots with a warm glow under each step.', { style: 'boots', color: '#ff7a45', color2: '#ffd166' }),
-  accessory('cyberwings', 'Cyber Wings', 'wings', 'Legendary', 350, 'Wide light wings with a neon blue frame.', { style: 'cyber', color: '#00e5ff', color2: '#7c5cff' }),
-  accessory('glow', 'Soft Glow', 'aura', 'Rare', 80, 'A warm halo of violet light.', { style: 'glow', color: '#8b6bff', color2: '#c7b3ff' }),
-  accessory('plasma', 'Plasma Aura', 'aura', 'Epic', 260, 'A crackling pink field of power.', { style: 'plasma', color: '#ff5bd0', color2: '#7c5cff' }),
-  accessory('sparkles', 'Sparkle Trail', 'effect', 'Rare', 90, 'Little stars that follow every good answer.', { style: 'sparkles', color: '#ffd166', color2: '#fff2b3' }),
-  accessory('orbitrings', 'Orbit Rings', 'effect', 'Epic', 240, 'Three mint rings that circle the character.', { style: 'orbit', color: '#5eead4', color2: '#0f766e' }),
-  accessory('sunsetbg', 'Sunset Sky', 'background', 'Common', 70, 'A warm sunset behind your companion.', { style: 'sunset', color: '#ff7a45', color2: '#ff3d7f' }),
-  accessory('nebula', 'Nebula Field', 'background', 'Epic', 200, 'A deep space cloud of violet and blue.', { style: 'nebula', color: '#7c5cff', color2: '#00c2ff' })
-];
+const extraItem = kind => (id, name, rarity, price, description) => ({ id, name, kind, rarity, price, description });
+const bubble = extraItem('bubbles'), wallpaper = extraItem('wallpapers'), font = extraItem('fonts');
 
 export const THEMES = [
   theme('midnight', 'Midnight Dark', 'Rare', 60, 'Deep blue-black panels with a soft violet light.', { bg: '#090b12', panel: '#10131f', raised: '#181c2d', line: '#272c44', text: '#f2f3fa', muted: '#a6aac2', accent: '#8b7bff', accent2: '#5577ff', onAccent: '#ffffff' }),
@@ -113,73 +47,117 @@ export const THEMES = [
   theme('auroratheme', 'Aurora', 'Epic', 140, 'Green and blue light over a polar night.', { bg: '#04110f', panel: '#081b17', raised: '#0f2a24', line: '#1d443b', text: '#edfff9', muted: '#9bd0c2', accent: '#35e0b0', accent2: '#6aa8ff', onAccent: '#001410' }),
   theme('sunset', 'Sunset', 'Epic', 100, 'Orange and rose light at the end of the day.', { bg: '#1a0f14', panel: '#241318', raised: '#341a21', line: '#4d2730', text: '#fff1e8', muted: '#d6a99c', accent: '#ff7a45', accent2: '#ff3d7f', onAccent: '#1a0a06' }),
   theme('minimalist', 'Minimalist', 'Rare', 60, 'Quiet white space with one indigo accent.', { bg: '#f7f7f9', panel: '#ffffff', raised: '#efeff3', line: '#e3e3ea', text: '#17171f', muted: '#6b6b78', accent: '#5b5bd6', accent2: '#8b5cf6', onAccent: '#ffffff' }),
-  theme('futuristic', 'Futuristic', 'Legendary', 150, 'A clean starship console in cyan and violet.', { bg: '#050a12', panel: '#0a121e', raised: '#111d2d', line: '#1d3046', text: '#eaf6ff', muted: '#8fb3cc', accent: '#00d4ff', accent2: '#8b5cf6', onAccent: '#001018' })
+  theme('futuristic', 'Futuristic', 'Legendary', 150, 'A clean starship console in cyan and violet.', { bg: '#050a12', panel: '#0a121e', raised: '#111d2d', line: '#1d3046', text: '#eaf6ff', muted: '#8fb3cc', accent: '#00d4ff', accent2: '#8b5cf6', onAccent: '#001018' }),
+  theme('forest', 'Forest', 'Rare', 80, 'Deep pine panels with a fresh leaf accent.', { bg: '#0a120d', panel: '#101b13', raised: '#18281c', line: '#27402d', text: '#effaf0', muted: '#a3c1a8', accent: '#5fd07f', accent2: '#b5e655', onAccent: '#06140a' }),
+  theme('rose', 'Rose', 'Rare', 80, 'A soft pink daytime look.', { bg: '#fff5f7', panel: '#ffffff', raised: '#fdeaef', line: '#f4d5dd', text: '#2b1219', muted: '#8a6570', accent: '#d6336c', accent2: '#f06595', onAccent: '#ffffff' }),
+  theme('mocha', 'Mocha', 'Epic', 110, 'Warm coffee browns for late nights.', { bg: '#15100d', panel: '#1f1814', raised: '#2c221c', line: '#43342a', text: '#f7ede4', muted: '#c2ab9a', accent: '#d9a066', accent2: '#e8c39e', onAccent: '#1d1008' })
 ];
 
-export const CATALOG = { characters: CHARACTERS, accessories: ACCESSORIES, themes: THEMES };
-const ALL_ITEMS = [...CHARACTERS, ...ACCESSORIES, ...THEMES];
-const ITEM_BY_ID = new Map(ALL_ITEMS.map(item => [item.id, item]));
-const SLOT_IDS = new Set(SLOTS.map(slot => slot.id));
+export const BUBBLES = [
+  bubble('bubble-solid', 'Solid', 'Common', 40, 'Your messages in one bold accent colour.'),
+  bubble('bubble-outline', 'Outline', 'Common', 40, 'A clean border with nothing behind it.'),
+  bubble('bubble-gradient', 'Gradient', 'Rare', 90, 'Your messages fade from one accent to the other.'),
+  bubble('bubble-neon', 'Neon', 'Epic', 140, 'A glowing edge around every message.')
+];
+
+export const WALLPAPERS = [
+  wallpaper('wall-dots', 'Dot grid', 'Common', 50, 'A quiet grid of dots behind the chat.'),
+  wallpaper('wall-blueprint', 'Blueprint', 'Rare', 80, 'Fine squared paper in your accent colour.'),
+  wallpaper('wall-glow', 'Soft glow', 'Rare', 100, 'Two pools of light in opposite corners.'),
+  wallpaper('wall-stars', 'Starfield', 'Epic', 160, 'A scatter of small stars.')
+];
+
+export const FONTS = [
+  font('font-rounded', 'Rounded', 'Common', 40, 'Friendly, soft letters everywhere in the chat.'),
+  font('font-serif', 'Serif', 'Common', 40, 'A bookish face for long answers.'),
+  font('font-mono', 'Mono', 'Rare', 70, 'Every letter the same width, like a terminal.')
+];
+
+/* kind sent by the browser → catalog list */
+export const SLOTS = { theme: 'themes', bubble: 'bubbles', wallpaper: 'wallpapers', font: 'fonts' };
+export const CATALOG = { themes: THEMES, bubbles: BUBBLES, wallpapers: WALLPAPERS, fonts: FONTS };
+const KINDS = Object.keys(CATALOG);
+const ITEM_BY_ID = new Map(KINDS.flatMap(kind => CATALOG[kind]).map(item => [item.id, item]));
 
 export const findItem = id => ITEM_BY_ID.get(String(id || '')) || null;
-export const isSlot = slot => SLOT_IDS.has(String(slot || ''));
 
 export class CustomizeError extends Error {
   constructor(status, code, message, extra = {}) { super(message); this.status = status; this.code = code; this.extra = extra; }
 }
 
+const original = () => Object.fromEntries(Object.keys(SLOTS).map(slot => [slot, null]));
+
 export function emptyState(email, nowIso) {
   return {
     version: CUSTOMIZE_VERSION, email,
-    owned: { characters: [DEFAULT_CHARACTER], accessories: [], themes: [] },
-    equipped: { character: DEFAULT_CHARACTER, theme: FREE_THEME, accessories: {} },
+    owned: Object.fromEntries(KINDS.map(kind => [kind, []])),
+    equipped: original(),
+    refund: null,
     createdAt: nowIso, updatedAt: nowIso
   };
 }
 
-/** Keeps only real items that belong to the matching kind, and repairs equipped choices. */
+/** Keeps only real items that belong to the matching kind, and repairs applied choices. */
 export function cleanState(raw, email, nowIso) {
   const state = emptyState(email, nowIso);
   const source = raw && typeof raw === 'object' ? raw : {};
-  for (const kind of ['characters', 'accessories', 'themes']) {
+  for (const kind of KINDS) {
     const ids = Array.isArray(source.owned?.[kind]) ? source.owned[kind] : [];
-    const valid = [...new Set(ids.filter(id => ITEM_BY_ID.get(id)?.kind === kind))];
-    if (kind === 'characters' && !valid.includes(DEFAULT_CHARACTER)) valid.unshift(DEFAULT_CHARACTER);
-    state.owned[kind] = valid;
+    state.owned[kind] = [...new Set(ids.filter(id => ITEM_BY_ID.get(id)?.kind === kind))];
   }
-  const character = source.equipped?.character;
-  if (ITEM_BY_ID.get(character)?.kind === 'characters' && state.owned.characters.includes(character)) state.equipped.character = character;
-  const theme = source.equipped?.theme;
-  if (theme === null || theme === undefined) state.equipped.theme = FREE_THEME;
-  else if (ITEM_BY_ID.get(theme)?.kind === 'themes' && state.owned.themes.includes(theme)) state.equipped.theme = theme;
-  const worn = source.equipped?.accessories && typeof source.equipped.accessories === 'object' ? source.equipped.accessories : {};
-  for (const [slot, id] of Object.entries(worn)) {
-    const item = ITEM_BY_ID.get(id);
-    if (item?.kind === 'accessories' && item.slot === slot && state.owned.accessories.includes(id)) state.equipped.accessories[slot] = id;
+  for (const [slot, kind] of Object.entries(SLOTS)) {
+    const id = source.equipped?.[slot];
+    if (ITEM_BY_ID.get(id)?.kind === kind && state.owned[kind].includes(id)) state.equipped[slot] = id;
   }
+  if (source.refund && Number.isInteger(source.refund.points)) state.refund = source.refund;
   if (typeof source.createdAt === 'string') state.createdAt = source.createdAt;
   return state;
 }
 
+/** Points owed for retired items still listed on an account. */
+export function retiredValue(raw) {
+  const ids = ['characters', 'accessories'].flatMap(kind => (Array.isArray(raw?.owned?.[kind]) ? raw.owned[kind] : []));
+  return [...new Set(ids)].reduce((sum, id) => sum + (Object.hasOwn(RETIRED_PRICES, id) ? RETIRED_PRICES[id] : 0), 0);
+}
+
 export function createCustomizeService({ getJson, putJson, rewards, now = () => Date.now(), ready = () => true, log = console } = {}) {
   if (!rewards || typeof rewards.withLock !== 'function') throw new Error('customize needs the rewards service');
-  const load = async email => cleanState(await getJson(customizeKey(email)), email, new Date(now()).toISOString());
   const save = async state => { state.updatedAt = new Date(now()).toISOString(); await putJson(customizeKey(state.email), state); };
+
+  async function undoable(change, undo) {
+    try { await change(); }
+    catch (error) {
+      try { await undo(); }
+      catch (undoError) { log.error('[customize] could not undo a points change after a failed save:', undoError?.message || undoError); }
+      throw error;
+    }
+  }
+
+  /* Call only inside the account's rewards lock. */
+  async function load(email) {
+    const raw = await getJson(customizeKey(email));
+    const state = cleanState(raw, email, new Date(now()).toISOString());
+    const owed = state.refund ? 0 : retiredValue(raw);
+    if (owed > 0) {
+      await rewards.creditLocked(email, owed);
+      state.refund = { points: owed, at: new Date(now()).toISOString() };
+      await undoable(() => save(state), () => rewards.debitLocked(email, owed));
+    }
+    return state;
+  }
 
   function view(state, points) {
     return {
       points,
       catalog: CATALOG,
-      categories: CATEGORIES,
-      slots: SLOTS,
       owned: state.owned,
       equipped: state.equipped,
-      defaults: { character: DEFAULT_CHARACTER, theme: FREE_THEME },
+      refund: state.refund,
       serverTime: new Date(now()).toISOString()
     };
   }
 
-  /** Read the account's collection and its live Viora Points balance. Nothing is written. */
+  /** The account's collection and its live Viora Points balance. */
   async function status(email) {
     return rewards.withLock(email, async () => {
       const state = await load(email);
@@ -191,7 +169,6 @@ export function createCustomizeService({ getJson, putJson, rewards, now = () => 
   async function buy(email, itemId) {
     const item = findItem(itemId);
     if (!item) throw new CustomizeError(404, 'unknown_item', 'That item does not exist.');
-    if (!(item.price > 0)) throw new CustomizeError(400, 'free_item', 'This item is already free.');
     return rewards.withLock(email, async () => {
       const state = await load(email);
       if (state.owned[item.kind].includes(item.id)) throw new CustomizeError(409, 'already_owned', 'You already own this item.', { itemId: item.id });
@@ -199,43 +176,25 @@ export function createCustomizeService({ getJson, putJson, rewards, now = () => 
       if (points < item.price) throw new CustomizeError(402, 'not_enough_points', 'This item costs ' + item.price + ' Viora Points. You have ' + points + '.', { itemId: item.id, price: item.price, points });
       const left = await rewards.debitLocked(email, item.price);
       state.owned[item.kind].push(item.id);
-      try { await save(state); }
-      catch (error) {
-        try { await rewards.creditLocked(email, item.price); }
-        catch (refundError) { log.error('[customize] could not refund points after a failed save:', refundError?.message || refundError); }
-        throw error;
-      }
+      await undoable(() => save(state), () => rewards.creditLocked(email, item.price));
       return view(state, left);
     });
   }
 
-  /** Equip an owned character, theme or accessory. Passing a null item id removes that accessory slot. */
-  async function equip(email, { kind, itemId = null, slot = null } = {}) {
+  /** Apply an owned item, or pass a null id to restore that part. kind 'reset' restores the whole original look. */
+  async function equip(email, { kind, itemId = null } = {}) {
     return rewards.withLock(email, async () => {
       const state = await load(email);
-      if (kind === 'character') {
-        const id = itemId || DEFAULT_CHARACTER;
-        if (findItem(id)?.kind !== 'characters') throw new CustomizeError(404, 'unknown_character', 'That character does not exist.');
-        if (!state.owned.characters.includes(id)) throw new CustomizeError(403, 'not_owned', 'Unlock this character before you equip it.');
-        state.equipped.character = id;
-      } else if (kind === 'theme') {
-        const id = itemId === null || itemId === '' ? null : itemId;
+      if (kind === 'reset') state.equipped = original();
+      else {
+        if (!Object.hasOwn(SLOTS, kind)) throw new CustomizeError(400, 'unknown_kind', 'Choose a theme, chat bubble, wallpaper or font.');
+        const id = itemId === '' ? null : itemId;
         if (id !== null) {
-          if (findItem(id)?.kind !== 'themes') throw new CustomizeError(404, 'unknown_theme', 'That theme does not exist.');
-          if (!state.owned.themes.includes(id)) throw new CustomizeError(403, 'not_owned', 'Unlock this theme before you apply it.');
+          if (findItem(id)?.kind !== SLOTS[kind]) throw new CustomizeError(404, 'unknown_item', 'That item does not exist.');
+          if (!state.owned[SLOTS[kind]].includes(id)) throw new CustomizeError(403, 'not_owned', 'Unlock this before you apply it.');
         }
-        state.equipped.theme = id;
-      } else if (kind === 'accessory') {
-        if (itemId === null || itemId === '') {
-          if (!isSlot(slot)) throw new CustomizeError(400, 'unknown_slot', 'Choose a valid accessory slot.');
-          delete state.equipped.accessories[slot];
-        } else {
-          const item = findItem(itemId);
-          if (item?.kind !== 'accessories') throw new CustomizeError(404, 'unknown_accessory', 'That accessory does not exist.');
-          if (!state.owned.accessories.includes(item.id)) throw new CustomizeError(403, 'not_owned', 'Unlock this accessory before you equip it.');
-          state.equipped.accessories[item.slot] = item.id;
-        }
-      } else return Promise.reject(new CustomizeError(400, 'unknown_kind', 'Choose character, theme or accessory.'));
+        state.equipped[kind] = id;
+      }
       await save(state);
       return view(state, await rewards.balanceLocked(email));
     });
