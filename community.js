@@ -1213,19 +1213,23 @@ export function createCommunityService(deps) {
       .sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0)).slice(0, 50)
       .map(meta => { const doc = cache.get(K.community(meta.id))?.value; return { ...summaryView(meta), joined: !!(doc?.members?.[me.id]) }; });
   }
-  async function userSearch(me, q) {
-    const query = clean(q, 60).toLowerCase();
-    if (query.length < 2) return [];
-    const [first, doc] = await Promise.all([loadDirectory(), getUser(me.id)]);
+  /* Everyone on Viora, or the people matching a search, one page at a time. Only names and photos leave the server;
+     an email address finds someone only when it is typed in full. */
+  async function userSearch(me, q, offset = 0) {
+    const query = clean(q, 254).toLowerCase();
+    const [first, doc] = await Promise.all([query ? loadDirectory() : freshDirectory(), getUser(me.id)]);
     const match = dir => [...dir.byId.values()].filter(u => u.id !== me.id && !doc.blocked.includes(u.id))
-      .filter(u => u.name.toLowerCase().includes(query) || u.email.includes(query));
+      .filter(u => !query || u.name.toLowerCase().includes(query) || u.email === query);
     let found = match(first);
-    if (!found.length) found = match(await freshDirectory());
+    if (query && !found.length) found = match(await freshDirectory());
+    if (!directory.at) throw httpError(503, 'Could not load people right now. Please try again.');
     const friends = new Set(doc.friends.map(f => f.id));
-    const starts = u => u.name.toLowerCase().startsWith(query) ? 0 : 1;
-    return found.sort((a, b) => starts(a) - starts(b) || a.name.localeCompare(b.name))
-      .slice(0, 20).map(u => ({ ...publicUser(u, statusOf(u.id)), friend: friends.has(u.id),
-        incoming: doc.incoming.some(x => x.id === u.id), outgoing: doc.outgoing.some(x => x.id === u.id) }));
+    const starts = u => query && u.name.toLowerCase().startsWith(query) ? 0 : 1;
+    found.sort((a, b) => starts(a) - starts(b) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    const from = Math.max(0, Math.floor(Number(offset)) || 0), page = found.slice(from, from + 50);
+    return { total: found.length, hasMore: from + page.length < found.length,
+      users: page.map(u => ({ ...publicUser(u, statusOf(u.id)), friend: friends.has(u.id),
+        incoming: doc.incoming.some(x => x.id === u.id), outgoing: doc.outgoing.some(x => x.id === u.id) })) };
   }
   async function globalSearch(me, q) {
     const query = clean(q, 100).toLowerCase();
@@ -1414,7 +1418,7 @@ export function createCommunityService(deps) {
 
       if (method === 'GET' && path === API + '/bootstrap') return json(res, 200, await bootstrap(me));
       if (method === 'GET' && path === API + '/discover') return json(res, 200, { communities: await discover(me, u.searchParams.get('q') || '') });
-      if (method === 'GET' && path === API + '/users') return json(res, 200, { users: await userSearch(me, u.searchParams.get('q') || '') });
+      if (method === 'GET' && path === API + '/users') return json(res, 200, await userSearch(me, u.searchParams.get('q') || '', u.searchParams.get('offset')));
       if (method === 'GET' && path === API + '/search') return json(res, 200, { results: await globalSearch(me, u.searchParams.get('q') || '') });
       if (method === 'GET' && path === API + '/notifications') { const box = await read(K.notifications(me.id), { items: [] }, 2000); return json(res, 200, { items: box.items, unread: box.items.filter(x => !x.read).length }); }
       if (method === 'POST' && path === API + '/notifications/read') {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createCommunityService } from '../community.js';
+import { createPeopleList } from '../community-people.js';
 
 const uid = email => createHash('sha256').update(email).digest('hex').slice(0, 24);
 const [A, B, C] = ['a@x.com', 'b@x.com', 'c@x.com'];
@@ -69,4 +70,26 @@ test('a new account can be found and a direct message keeps the other name', asy
   await s.add(A, B); await s.call(B, 'POST', `/friends/requests/${uid(A)}/accept`);
   const dm = (await s.call(A, 'POST', '/dms', { userId: uid(B), memberIds: [uid(B)], type: 'dm' })).body.conversation;
   assert.equal((await s.call(B, 'GET', `/dms/${dm.id}/messages`)).body.conversation.name, 'Ann');
+});
+
+test('everyone who signed up is listed without searching, by name only', async () => {
+  const users = [{ email: A, name: 'Ann' }, ...Array.from({ length: 60 }, (_, i) => ({ email: `p${i}@x.com`, name: 'Person ' + String(i).padStart(2, '0') }))];
+  const s = setup(users);
+  const first = (await s.call(A, 'GET', '/users?q=')).body;
+  assert.equal(first.total, 60); assert.equal(first.users.length, 50); assert.equal(first.hasMore, true);
+  assert.ok(!JSON.stringify(first).includes('@x.com'));
+  assert.equal((await s.call(A, 'GET', '/users?q=&offset=50')).body.users.length, 10);
+  assert.equal((await s.call(A, 'GET', '/users?q=x.com')).body.total, 0);
+  assert.equal((await s.call(A, 'GET', '/users?q=p7@x.com')).body.total, 1);
+});
+
+test('the people list survives a failed read and drops deleted accounts', async () => {
+  const files = new Map([['users/1', { email: A, name: 'Ann' }], ['users/2', { email: B, name: 'Ben' }]]);
+  let fail = false, clock = 0;
+  const people = createPeopleList({ listKeys: async () => ({ keys: [...files.keys()] }), getJson: async k => { if (fail) throw new Error('B2'); return files.get(k); }, now: () => clock });
+  assert.equal((await people()).length, 2);
+  fail = true; clock = 3600e3;
+  assert.equal((await people()).length, 2);
+  files.delete('users/2');
+  assert.deepEqual(names(await people()), ['Ann']);
 });

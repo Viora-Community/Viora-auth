@@ -37,6 +37,7 @@ import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
 import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
 import { createCommunityService } from './community.js';
+import { createPeopleList } from './community-people.js';
 
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_SECRET } = process.env;
 const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
@@ -383,7 +384,7 @@ function verifyCommunityMedia(tokenValue) {
 }
 const community = createCommunityService({
   b2Ready, getJson, putJson, getObject, putObject, userOf, json, readBody, cors,
-  listUsers: async () => (await readAdminUsers(1500)).rows.map(row => ({ email: row.email, name: row.name || '', picture: row.picture || '' })),
+  listUsers: createPeopleList({ listKeys, getJson }),
   getUser: email => getJson(userKey(normEmail(email))),
   generate: communityModel,
   onPost: email => (b2Ready() ? rewards.recordEvent(normEmail(email), 'community') : null),
