@@ -237,6 +237,7 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 - Saves made only on the secondary are remembered (marker objects under `_viora-failover/pending/` in the secondary bucket) and copied back to the primary every 5 minutes, verified by SHA-256.
 - A save fails with an error if neither account stored it.
 - Data created before failover existed is only on the primary. Copy it once from Admin → Storage & Backups → "Copy existing data to the secondary". This copies only missing files and never overwrites or deletes.
+- Saving exactly the same content again within 10 minutes is skipped, on both accounts.
 - Switch off with `B2_FAILOVER_ENABLED=false`.
 
 ## Viora Motion (image to video)

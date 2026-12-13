@@ -161,17 +161,23 @@ export function createCommunityService(deps) {
   /* A missing file gives the fallback. A failed read throws: treating it as empty would let the next
      write replace real messages or friends with nothing. */
   const CACHE_MIN = 30e3; // this service is the only writer and write() refreshes the cache
+  const REMINDERS_CACHE = 10 * 60e3;
+  const cacheFor = (key, ttl) => key === K.reminders ? REMINDERS_CACHE : Math.max(ttl, CACHE_MIN);
   async function read(key, fallback = null, ttl = 5000) {
     const hit = cache.get(key);
     if (hit && hit.until > now()) return structuredClone(hit.value);
     const stored = await getJson(key);
-    if (stored == null) return fallback;
-    cache.set(key, { value: structuredClone(stored), until: now() + Math.max(ttl, CACHE_MIN) });
+    if (stored == null) {
+      // The reminder timer asks every 30 seconds, so "there are no reminders" is remembered too.
+      if (key === K.reminders) cache.set(key, { value: structuredClone(fallback), until: now() + REMINDERS_CACHE });
+      return fallback;
+    }
+    cache.set(key, { value: structuredClone(stored), until: now() + cacheFor(key, ttl) });
     return stored;
   }
   async function write(key, value, ttl = 5000) {
     await putJson(key, value);
-    cache.set(key, { value: structuredClone(value), until: now() + Math.max(ttl, CACHE_MIN) });
+    cache.set(key, { value: structuredClone(value), until: now() + cacheFor(key, ttl) });
     return value;
   }
   function drop(...keys) { for (const key of keys.flat()) cache.delete(key); }
@@ -1071,7 +1077,7 @@ export function createCommunityService(deps) {
   /* ---------- reminders ---------- */
   async function tick() {
     if (!b2Ready()) return { fired: 0 };
-    const reminders = await read(K.reminders, { items: [] }, 0);
+    const reminders = await read(K.reminders, { items: [] });
     let fired = 0;
     for (const item of reminders.items) {
       if (item.firedAt || item.done || Date.parse(item.dueAt) > now()) continue;
@@ -1083,7 +1089,7 @@ export function createCommunityService(deps) {
       } catch {}
       try { await postAI(me, item.scopeType, item.scopeId, 'Reminder: ' + item.text, { privateTo: me.id, action: { kind: 'reminder', status: 'due', dueAt: item.dueAt } }); } catch {}
     }
-    if (fired) await write(K.reminders, reminders, 0);
+    if (fired) await write(K.reminders, reminders);
     return { fired };
   }
 

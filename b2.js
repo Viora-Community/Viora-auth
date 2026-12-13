@@ -289,6 +289,7 @@ export function createBackupClient(prefix, env = process.env) {
    Keys under backups/ and _viora-storage-test/ are never mirrored. Turn it off with B2_FAILOVER_ENABLED=false. */
 const MARKERS = '_viora-failover/pending/';
 const PRIMARY_DOWN_MS = 60000;
+const SAME_SAVE_MS = 10 * 60000; // short, so a change made outside this server is not hidden for long
 const failoverStatus = status => status === 401 || status === 403 || RETRY_STATUS.has(status);
 const skipMirror = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
 const markerKey = key => MARKERS + sha256(key) + '.json';
@@ -303,8 +304,15 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
   const mirrorRetry = new Map();  // key -> 'put' | 'delete' : secondary missed a write the primary has
-  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, mirrorFailures: 0, resynced: 0 };
+  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, mirrorFailures: 0, resynced: 0, unchangedSkipped: 0 };
   let markersLoaded = false;
+  /* What this server last saved under each name. Saving the very same content again soon after is skipped. */
+  const lastSaved = new Map(); // key -> { hash, at }
+  const remember = (key, hash) => {
+    lastSaved.delete(key);
+    lastSaved.set(key, { hash, at: now() });
+    if (lastSaved.size > 5000) lastSaved.delete(lastSaved.keys().next().value);
+  };
 
   const primaryDown = () => now() < primaryDownUntil;
   const markPrimaryDown = reason => {
@@ -391,11 +399,18 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   async function put(key, body, contentType) {
     await loadMarkers();
+    const hash = sha256(body), last = lastSaved.get(key);
+    if (last && last.hash === hash && now() - last.at < SAME_SAVE_MS && !pending.has(key) && !mirrorRetry.has(key)) {
+      counters.unchangedSkipped += 1;
+      return { response: new Response(null, { status: 200 }), stored: 'unchanged' };
+    }
+    lastSaved.delete(key); // until this save succeeds, what is stored is not known
     const first = await tryPrimary('PUT', key, body, contentType);
     if (first.response) {
       if (!first.response.ok) return { response: first.response };
       await mirror('PUT', key, body, contentType);
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
+      if (!skipMirror(key)) remember(key, hash);
       return { response: first.response, stored: enabled && !skipMirror(key) && !mirrorRetry.has(key) ? 'both' : 'primary' };
     }
     if (skipMirror(key)) throw new Error('B2 PUT 503');
@@ -408,6 +423,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   async function del(key) {
     await loadMarkers();
+    lastSaved.delete(key);
     const first = await tryPrimary('DELETE', key);
     if (first.response) {
       if (!first.response.ok && first.response.status !== 404) return { response: first.response };
@@ -525,7 +541,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     existingDataCopy: { ...seed }
   });
 
-  return { get, put, del, resync, startResync, seedSecondary, status, isEnabled: () => enabled };
+  return { get, put, del, resync, startResync, seedSecondary, status, forget: key => lastSaved.delete(key), isEnabled: () => enabled };
 }
 
 let failover = null;
@@ -660,6 +676,7 @@ export async function listObjectVersions(prefix = '', keyMarker = '', versionIdM
 
 /** Permanently remove one exact object version or delete marker. */
 export async function deleteObjectVersion(key, versionId) {
+  getFailover().forget(key);
   if (!key || !versionId) throw new Error('A key and version ID are required for version deletion.');
   const response = await request('DELETE', key, null, new URLSearchParams({ versionId }));
   if (!response.ok && response.status !== 404) throw new Error('B2 DELETE VERSION ' + response.status);

@@ -658,3 +658,13 @@ test('Viora AI design suggestions fail safely when output or AI is unavailable',
   const noAiCommunity = noAiCreated.res.body.community;
   assert.equal((await call(noAiSvc, noAi.res, 'alice_token', 'POST', `/api/community/communities/${noAiCommunity.id}/channels/${noAiCommunity.channels[0].id}/design`, {})).res.code, 503);
 });
+
+test('the reminder timer does not read storage on every tick', async () => {
+  const h = harness();
+  let reads = 0, clock = Date.parse('2026-01-01T00:00:00Z');
+  const get = h.deps.getJson;
+  h.deps.getJson = async key => { if (key === 'community/reminders.json') reads++; return get(key); };
+  const svc = createCommunityService({ ...h.deps, now: () => clock });
+  for (let i = 0; i < 120; i++) { await svc.tick(); clock += 30e3; } // one idle hour
+  assert.ok(reads <= 6, 'read ' + reads + ' times');
+});
