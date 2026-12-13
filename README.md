@@ -349,3 +349,7 @@ level:` rule, the server does not add a second copy of the guide; the budget and
   request costs in credits, so it stays the person's own choice.
 - Each reply carries `viora_level` with what really happened: level, applied, budget, review, and
   `researchDepth: "unchanged"`.
+
+## Keep-awake
+
+On Render, the server visits its own address and sends the Flash model a one-word message every 3 minutes, so neither goes to sleep when nobody is using Viora. Nothing is saved. Render supplies `RENDER_EXTERNAL_URL` automatically (elsewhere, set `KEEP_AWAKE_URL`). Set `KEEP_AWAKE=off` to turn it off.

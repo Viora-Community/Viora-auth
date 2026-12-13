@@ -15,6 +15,7 @@ import { planThink, THINK_GUIDE, THINK_LIMITS, thinkTemperature, thinkReport, cr
 import { planResponseLevel, levelReport, effectiveTokens } from './response-level.js';
 import { accountFlowDecision } from './auth-flow.js';
 import { createAdminAccess } from './admin-access.js';
+import { startKeepAwake } from './keep-awake.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
@@ -3190,3 +3191,4 @@ http.createServer(async (req, res) => {
 startStorageResync(); // copies outage-time writes back to the primary every 5 minutes
 backups.startSchedule(); // does nothing unless BACKUP_ENABLED and BACKUP_INTERVAL_HOURS are set
 community.start(); // reminder ticks and SSE heartbeats for Viora Community
+startKeepAwake({ apiUrl: NV, model: ASSIST.flash.chain[0] }); // on Render only: a throwaway message every 3 minutes
