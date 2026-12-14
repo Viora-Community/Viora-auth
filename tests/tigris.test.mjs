@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createFailover, createTigrisClient } from '../b2.js';
+
+const env = { TIGRIS_ACCESS_KEY_ID: 'tid_x', TIGRIS_SECRET_ACCESS_KEY: 'tsec_y', TIGRIS_BUCKET: 'viora' };
+
+test('no TIGRIS_ variables means no Tigris', () => {
+  assert.equal(createTigrisClient({}), null);
+  assert.deepEqual(createTigrisClient({ TIGRIS_BUCKET: 'viora' }).missing, ['TIGRIS_ACCESS_KEY_ID', 'TIGRIS_SECRET_ACCESS_KEY']);
+});
+
+test('Tigris requests put the bucket in the host name', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => { seen.push([init.method, url, init.headers.Authorization]); return new Response('{}', { status: 200 }); });
+  await createTigrisClient(env).raw('GET', 'users/a.json');
+  assert.equal(seen[0][1], 'https://viora.t3.storage.dev/users/a.json');
+  assert.match(seen[0][2], /Credential=tid_x\/\d{8}\/auto\/s3\//);
+});
+
+function setup() {
+  const store = new Map(), state = { primary: 200 };
+  const secondary = {
+    name: 'Tigris', missing: [], requireSeed: true, deleteMarker: async k => { store.delete(k); }, list: async () => ({ keys: [] }),
+    raw: async (method, key, body) => {
+      if (method === 'PUT') { store.set(key, body); return new Response(null, { status: 200 }); }
+      if (method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
+      return store.has(key) ? new Response(method === 'HEAD' ? null : store.get(key), { status: 200 }) : new Response(null, { status: 404 });
+    }
+  };
+  const files = { 'users/a.json': '{"n":1}' };
+  const f = createFailover({
+    env: {}, secondary, log: { error() {}, log() {} },
+    primarySend: async (method, key) => new Response(state.primary === 200 ? files[key] ?? '' : '', { status: state.primary !== 200 ? state.primary : files[key] ? 200 : 404 }),
+    primaryList: async () => ({ keys: Object.keys(files), truncated: false })
+  });
+  return { f, store, state };
+}
+const settled = async f => { while (f.status().existingDataCopy.running) await new Promise(r => setTimeout(r, 5)); };
+
+test('before the copy, an outage is an error and not a missing file', async () => {
+  const { f, state } = setup();
+  state.primary = 403;
+  await assert.rejects(f.get('users/a.json'), /have not been copied/);
+});
+
+test('after the copy, Tigris answers when Backblaze does not', async () => {
+  const { f, store, state } = setup();
+  await f.seedSecondary(); await settled(f);
+  state.primary = 503;
+  assert.equal(await (await f.get('users/a.json')).response.text(), '{"n":1}');
+  assert.equal((await f.get('users/new.json')).response.status, 404);
+  await f.purge('users/a.json');
+  assert.equal(store.has('users/a.json'), false);
+});

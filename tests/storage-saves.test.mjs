@@ -31,3 +31,13 @@ test('a save that only reached the secondary is never treated as done', async ()
   await f.put('a.json', '1'); await f.put('a.json', '1');
   assert.equal(calls.filter(c => c === 'secondary PUT').length, 4); // two saves and two markers
 });
+
+test('rewards stop saving once today has nothing left to count', async () => {
+  const { createRewardsService } = await import('../rewards.js');
+  const map = new Map(); let writes = 0;
+  const rewards = createRewardsService({ getJson: async k => structuredClone(map.get(k)) ?? null, putJson: async (k, v) => { writes++; map.set(k, structuredClone(v)); }, now: () => Date.parse('2026-12-13T12:00:00Z') });
+  for (let i = 0; i < 3; i++) await rewards.recordActivity('a@x.com', { event: 'chat' });
+  const before = writes;
+  for (let i = 0; i < 20; i++) await rewards.recordActivity('a@x.com', { event: 'chat' });
+  assert.equal(writes, before);
+});
