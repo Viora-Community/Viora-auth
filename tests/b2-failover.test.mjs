@@ -22,7 +22,7 @@ function setup(env = {}) {
   const p = fakeBucket(), s = fakeBucket();
   let clock = 1_000_000;
   const secondary = {
-    missing: [], sameAsPrimary: () => false,
+    name: 'Tigris', missing: [], sameAsPrimary: () => false,
     raw: (...a) => s.send(...a),
     deleteMarker: async key => { s.objects.delete(key); },
     get: async key => { const o = s.objects.get(key); return o ? { body: o.body, contentType: o.type } : null; },
@@ -95,6 +95,61 @@ test('a restarted server remembers writes that still need copying back', async (
   assert.equal((await fresh.resync()).copiedToPrimary, 1);
 });
 
+test('the save log shows whether each copy reached the fallback, and why it failed', async () => {
+  const { s, fo } = setup();
+  await fo.put('users/a.json', '{"v":1}', 'application/json');
+  let saves = fo.status().saves;
+  assert.equal(saves.provider, 'Tigris');
+  assert.equal(saves.recent[0].key, 'users/a.json');
+  assert.equal(saves.recent[0].op, 'put');
+  assert.equal(saves.recent[0].ok, true);
+  assert.equal(saves.recent[0].where, 'mirror');
+  assert.equal(saves.lastSave.ok, true);
+
+  s.fail(500);
+  await fo.put('users/b.json', '{"v":2}', 'application/json');
+  saves = fo.status().saves;
+  assert.equal(saves.recent[0].key, 'users/b.json');
+  assert.equal(saves.recent[0].ok, false);
+  assert.match(saves.recent[0].error, /HTTP 500/);
+  assert.ok(saves.recent.length <= 20, 'the log is bounded');
+});
+
+test('a save made during a Backblaze outage is logged as a fallback-only save', async () => {
+  const { p, fo } = setup();
+  p.fail(503);
+  await fo.put('users/new.json', '{"n":1}', 'application/json');
+  const entry = fo.status().saves.recent[0];
+  assert.equal(entry.key, 'users/new.json');
+  assert.equal(entry.ok, true);
+  assert.equal(entry.where, 'fallback-only');
+});
+
+test('the log is bounded, marks a switched-off failover, and shows a retry', async () => {
+  const { s, fo } = setup();
+  for (let i = 0; i < 25; i++) await fo.put('users/' + i + '.json', '{"i":' + i + '}', 'application/json');
+  assert.equal(fo.status().saves.provider, 'Tigris');
+  assert.equal(fo.status().saves.recent.length, 20, 'only the newest 20 are kept');
+
+  s.fail(500);
+  await fo.put('users/retry.json', '{"r":1}', 'application/json');
+  assert.equal(fo.status().saves.recent[0].where, 'mirror');
+  assert.equal(fo.status().saves.recent[0].ok, false);
+  s.fail(0);
+  await fo.resync();
+  const retry = fo.status().saves.recent[0];
+  assert.equal(retry.key, 'users/retry.json');
+  assert.equal(retry.where, 'retry');
+  assert.equal(retry.ok, true);
+
+  const off = setup({ B2_FAILOVER_ENABLED: 'false' });
+  await off.fo.put('users/off.json', '{}');
+  const saves = off.fo.status().saves;
+  assert.equal(saves.enabled, false);
+  assert.equal(saves.reason, 'failover_switched_off');
+  assert.equal(saves.recent.length, 0);
+});
+
 test('a write fails loudly when both accounts fail; nothing is reported as saved', async () => {
   const { p, s, fo } = setup();
   p.fail(503); s.fail(503);
@@ -139,6 +194,11 @@ test('copying existing data only adds missing objects and never overwrites the s
   assert.equal(report.copied, 1);
   assert.equal(report.alreadyThere, 1);
   assert.equal(report.failed, 0);
+  assert.equal(fo.status().saves.provider, 'Secondary Backblaze');
+  const seeded = fo.status().saves.recent.find(entry => entry.where === 'seed');
+  assert.ok(seeded, 'the first copy appears in the save log');
+  assert.equal(seeded.key, 'users/old.json');
+  assert.equal(seeded.ok, true);
   assert.equal(s.objects.get('users/old.json').body.toString(), '{"old":1}');
   assert.equal(s.objects.get('users/both.json').body.toString(), '{"secondary":1}', 'existing secondary copy untouched');
   assert.ok(!s.objects.has('backups/v1/data/x'));

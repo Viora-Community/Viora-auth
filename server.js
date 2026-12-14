@@ -1267,10 +1267,11 @@ async function handleAdmin(req, res, u) {
     return json(res, 200, { accounts: storageTester.overview(), failover: storageFailoverStatus() });
   }
   if (path === '/api/admin/storage/tigris' && req.method === 'GET') {
-    try { return json(res, 200, await tigrisInventory({ prefix: u.searchParams.get('prefix') || '', cursor: u.searchParams.get('cursor') || '' })); }
+    const saves = storageFailoverStatus().saves;
+    try { return json(res, 200, { ...await tigrisInventory({ prefix: u.searchParams.get('prefix') || '', cursor: u.searchParams.get('cursor') || '' }), saves }); }
     catch (error) {
       console.error('[admin] Tigris listing failed:', error?.message || error);
-      return json(res, 503, { error: 'Tigris did not answer. Check the TIGRIS_ settings and the server log.' });
+      return json(res, 503, { error: 'Tigris did not answer. Check the TIGRIS_ settings and the server log.', saves });
     }
   }
   if (path === '/api/admin/storage/failover/resync' && req.method === 'POST') {

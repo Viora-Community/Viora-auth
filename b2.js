@@ -286,11 +286,15 @@ export function createBackupClient(prefix, env = process.env) {
   };
 }
 
+/** The variables Tigris needs. One list is shared by the client, the admin view and the storage checks. */
+export const TIGRIS_REQUIRED_KEYS = Object.freeze(['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET']);
+export const TIGRIS_REQUIRED_VARS = Object.freeze(TIGRIS_REQUIRED_KEYS.map(name => 'TIGRIS_' + name));
+
 /** The Tigris fallback, or null when no TIGRIS_ variable is set. It only needs what the failover uses. */
 export function createTigrisClient(env = process.env) {
   const value = name => String(env['TIGRIS_' + name] || '').trim();
-  if (!['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET'].some(value)) return null;
-  const missing = ['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET'].filter(name => !value(name)).map(name => 'TIGRIS_' + name);
+  if (!TIGRIS_REQUIRED_KEYS.some(value)) return null;
+  const missing = TIGRIS_REQUIRED_KEYS.filter(name => !value(name)).map(name => 'TIGRIS_' + name);
   const config = {
     keyId: value('ACCESS_KEY_ID'), appKey: value('SECRET_ACCESS_KEY'), bucket: value('BUCKET'), region: value('REGION') || 'auto',
     endpoint: (value('ENDPOINT') || 'https://t3.storage.dev').replace(/\/+$/, ''), virtualHost: true, envPrefix: 'TIGRIS_', timeoutMs: 60000
@@ -341,7 +345,7 @@ export function createTigrisClient(env = process.env) {
 
 /** Read-only look inside the Tigris bucket for /admin. File contents are never returned. */
 export async function tigrisInventory({ prefix = '', cursor = '' } = {}, client = createTigrisClient()) {
-  if (!client) return { configured: false, missing: ['TIGRIS_ACCESS_KEY_ID', 'TIGRIS_SECRET_ACCESS_KEY', 'TIGRIS_BUCKET'] };
+  if (!client) return { configured: false, missing: [...TIGRIS_REQUIRED_VARS] };
   const info = { configured: !client.missing.length, missing: client.missing, ...client.describe() };
   if (!info.configured) return info;
   const page = await client.listObjects(String(prefix).slice(0, 200), String(cursor).slice(0, 2048));
@@ -376,6 +380,17 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const mirrorRetry = new Map();  // key -> 'put' | 'delete' : secondary missed a write the primary has
   const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, mirrorFailures: 0, resynced: 0, unchangedSkipped: 0 };
   let markersLoaded = false;
+  /* Recent saves that reached the fallback, newest first. Kept in memory only, so a restart clears it.
+     The /admin Tigris card shows this log so an operator can see whether Tigris is really saving. */
+  const SAVE_LOG_SIZE = 20;
+  const saveLog = [];
+  let lastSave = null;
+  const saveEntry = (key, op, ok, where, ms, error = '') => ({ at: new Date(now()).toISOString(), key, op, ok, where, ms, error });
+  const recordSave = entry => {
+    saveLog.unshift(entry);
+    if (saveLog.length > SAVE_LOG_SIZE) saveLog.length = SAVE_LOG_SIZE;
+    lastSave = entry;
+  };
   /* What this server last saved under each name. Saving the very same content again soon after is skipped. */
   const lastSaved = new Map(); // key -> { hash, at }
   const remember = (key, hash) => {
@@ -440,13 +455,16 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   async function mirror(method, key, body, contentType) {
     if (!enabled || skipMirror(key)) return;
+    const started = Date.now(), op = method === 'DELETE' ? 'delete' : 'put', where = mirrorRetry.has(key) ? 'retry' : 'mirror';
     try {
       const r = await secondary.raw(method, key, body, null, contentType);
       if (!r.ok && !(method === 'DELETE' && r.status === 404)) throw new Error('HTTP ' + r.status);
       mirrorRetry.delete(key);
+      recordSave(saveEntry(key, op, true, where, Date.now() - started));
     } catch (error) {
       counters.mirrorFailures += 1;
-      mirrorRetry.set(key, method === 'DELETE' ? 'delete' : 'put');
+      mirrorRetry.set(key, op);
+      recordSave(saveEntry(key, op, false, where, Date.now() - started, error?.message || 'error'));
       log.error('[b2-failover] secondary copy failed (' + (error?.message || 'error') + '); will retry');
     }
   }
@@ -493,9 +511,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       return { response: first.response, stored: enabled && !skipMirror(key) && !mirrorRetry.has(key) ? 'both' : 'primary' };
     }
     if (skipMirror(key)) throw new Error('B2 PUT 503');
+    const started = Date.now();
     const r = await secondary.raw('PUT', key, body, null, contentType);
-    if (!r.ok) throw new Error('B2 PUT ' + r.status + ' (primary and secondary both failed)');
+    if (!r.ok) {
+      recordSave(saveEntry(key, 'put', false, 'fallback-only', Date.now() - started, 'HTTP ' + r.status));
+      throw new Error('B2 PUT ' + r.status + ' (primary and secondary both failed)');
+    }
     counters.writesOnlyOnSecondary += 1;
+    recordSave(saveEntry(key, 'put', true, 'fallback-only', Date.now() - started));
     await saveMarker(key, 'put');
     return { response: r, stored: 'secondary' };
   }
@@ -511,8 +534,13 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       return { response: first.response };
     }
     if (skipMirror(key)) throw new Error('B2 DELETE 503');
+    const started = Date.now();
     const r = await secondary.raw('DELETE', key);
-    if (!r.ok && r.status !== 404) throw new Error('B2 DELETE ' + r.status + ' (primary and secondary both failed)');
+    if (!r.ok && r.status !== 404) {
+      recordSave(saveEntry(key, 'delete', false, 'fallback-only', Date.now() - started, 'HTTP ' + r.status));
+      throw new Error('B2 DELETE ' + r.status + ' (primary and secondary both failed)');
+    }
+    recordSave(saveEntry(key, 'delete', true, 'fallback-only', Date.now() - started));
     await saveMarker(key, 'delete');
     return { response: r };
   }
@@ -578,6 +606,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
           for (const key of page.keys) {
             if (skipMirror(key)) continue;
             seed.scanned += 1;
+            const started = Date.now();
             try {
               const head = await secondary.raw('HEAD', key);
               if (head.ok) { seed.alreadyThere += 1; continue; }
@@ -591,7 +620,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
               const back = await secondary.raw('GET', key);
               if (!back.ok || sha256(Buffer.from(await back.arrayBuffer())) !== sha256(body)) throw new Error('verification mismatch');
               seed.copied += 1;
-            } catch (error) { seed.failed += 1; seed.lastError = error?.message || 'error'; }
+              recordSave(saveEntry(key, 'put', true, 'seed', Date.now() - started));
+            } catch (error) {
+              seed.failed += 1; seed.lastError = error?.message || 'error';
+              recordSave(saveEntry(key, 'put', false, 'seed', Date.now() - started, error?.message || 'error'));
+            }
           }
           token = page.truncated ? page.nextToken : '';
         } while (token);
@@ -613,18 +646,30 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     return timer;
   }
 
-  const status = () => ({
-    enabled,
-    fallback: secondary.name || 'Secondary Backblaze',
-    reason: enabled ? '' : !independent ? (secondary.missing.length ? 'secondary_not_configured' : 'secondary_same_as_primary') : !secondaryOn ? 'secondary_switched_off' : 'failover_switched_off',
-    activeForReads: enabled && primaryDown() ? 'secondary' : 'primary',
-    primaryDownUntil: primaryDown() ? new Date(primaryDownUntil).toISOString() : null,
-    lastPrimaryError, lastFailoverAt,
-    waitingToCopyBackToPrimary: pending.size,
-    waitingToCopyToSecondary: mirrorRetry.size,
-    counters: { ...counters },
-    existingDataCopy: { ...seed }
-  });
+  const status = () => {
+    const reason = enabled ? '' : !independent ? (secondary.missing.length ? 'secondary_not_configured' : 'secondary_same_as_primary') : !secondaryOn ? 'secondary_switched_off' : 'failover_switched_off';
+    const provider = secondary.name || 'Secondary Backblaze';
+    const lastSuccess = saveLog.find(entry => entry.ok) || null;
+    return {
+      enabled,
+      fallback: provider,
+      reason,
+      activeForReads: enabled && primaryDown() ? 'secondary' : 'primary',
+      primaryDownUntil: primaryDown() ? new Date(primaryDownUntil).toISOString() : null,
+      lastPrimaryError, lastFailoverAt,
+      waitingToCopyBackToPrimary: pending.size,
+      waitingToCopyToSecondary: mirrorRetry.size,
+      counters: { ...counters },
+      saves: {
+        provider, enabled, reason,
+        lastSave: lastSave ? { ...lastSave } : null,
+        lastSuccess: lastSuccess ? { ...lastSuccess } : null,
+        recent: saveLog.map(entry => ({ ...entry })),
+        existingDataCopy: { ...seed }
+      },
+      existingDataCopy: { ...seed }
+    };
+  };
 
   /** Removes the fallback's copy of a file that is being erased for good (account deletion). */
   async function purge(key) {
