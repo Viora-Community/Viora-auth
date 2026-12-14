@@ -162,14 +162,15 @@ export function createCommunityService(deps) {
      write replace real messages or friends with nothing. */
   const CACHE_MIN = 30e3; // this service is the only writer and write() refreshes the cache
   const REMINDERS_CACHE = 10 * 60e3;
-  const cacheFor = (key, ttl) => key === K.reminders ? REMINDERS_CACHE : Math.max(ttl, CACHE_MIN);
+  const longLived = key => key === K.reminders || key.startsWith('community/inbox/');
+  const cacheFor = (key, ttl) => longLived(key) ? REMINDERS_CACHE : Math.max(ttl, CACHE_MIN);
   async function read(key, fallback = null, ttl = 5000) {
     const hit = cache.get(key);
     if (hit && hit.until > now()) return structuredClone(hit.value);
     const stored = await getJson(key);
     if (stored == null) {
       // The reminder timer asks every 30 seconds, so "there are no reminders" is remembered too.
-      if (key === K.reminders) cache.set(key, { value: structuredClone(fallback), until: now() + REMINDERS_CACHE });
+      if (longLived(key)) cache.set(key, { value: structuredClone(fallback), until: now() + REMINDERS_CACHE });
       return fallback;
     }
     cache.set(key, { value: structuredClone(stored), until: now() + cacheFor(key, ttl) });
@@ -229,7 +230,7 @@ export function createCommunityService(deps) {
     })());
   }
   async function loadDirectory() {
-    if (!directory.byId.size) await refreshDirectory();
+    if (!directory.byId.size || !directory.at) await refreshDirectory();
     else if (now() - directory.at > 60e3) refreshDirectory();
     return directory;
   }
@@ -1174,7 +1175,7 @@ export function createCommunityService(deps) {
     }));
     return Object.fromEntries(counts);
   }
-  async function bootstrap(me) {
+  async function bootstrap(me, light = false) {
     const doc = await ensureUser(me);
     const joined = [...new Set(doc.joined || [])];
     const [index, notif, reminders, found, conversations] = await Promise.all([
@@ -1183,9 +1184,9 @@ export function createCommunityService(deps) {
       read(K.reminders, { items: [] }, 4000),
       Promise.all(joined.map(async id => {
         const c = await getCommunity(id);
-        return c?.members[me.id] ? { id, view: communityView(c, me.id, await unreadFor(c, me.id)) } : { id, gone: true };
+        return c?.members[me.id] ? { id, view: communityView(c, me.id, light ? {} : await unreadFor(c, me.id)) } : { id, gone: true };
       })),
-      Promise.all([...new Set(doc.conversations || [])].slice(-40).map(async id => {
+      Promise.all([...new Set(light ? [] : doc.conversations || [])].slice(-40).map(async id => {
         const conv = await getConversation(id);
         if (!conv || !conv.members.some(m => m.id === me.id)) return null;
         const box = await read(K.dmMessages(id), { messages: [] }, 4000);
@@ -1394,6 +1395,84 @@ export function createCommunityService(deps) {
     res.write('event: presence\ndata: ' + JSON.stringify({ userId: ticket.userId, status: 'online' }) + '\n\n');
     return true;
   }
+  /* ---------- mailbox ----------
+     Chats are saved in each person's browser. The server only holds a message until the recipient's browser
+     has saved it and confirms; then it is deleted here. */
+  const inboxKey = id => 'community/inbox/' + id + '.json';
+  const INBOX_MAX = 2000, RELAY_FILES = 2.8e6; // base64 characters, about 2 MB of files per message
+  const RELAY_KINDS = ['message', 'edit', 'delete', 'reaction', 'tasks', 'vote'];
+  async function deliver(ids, item) {
+    await Promise.all(ids.map(id => withLock(inboxKey(id), async () => {
+      const box = await read(inboxKey(id), { items: [] });
+      box.items = [...box.items, item].slice(-INBOX_MAX);
+      await write(inboxKey(id), box);
+    })));
+    emit(ids, 'relay', {});
+  }
+  async function blockedBetween(me, otherId) {
+    const [mine, theirs] = await Promise.all([getUser(me.id), getUser(otherId)]);
+    return mine.blocked.includes(otherId) || theirs.blocked.includes(me.id);
+  }
+  function relayMessage(input) {
+    const id = clean(input?.id, 80);
+    if (!id) throw httpError(400, 'That message could not be sent.');
+    let size = 0;
+    const attachments = (Array.isArray(input.attachments) ? input.attachments : []).slice(0, 5).map(a => {
+      const data = String(a?.data || '');
+      size += data.length;
+      return { name: clean(a?.name, 160) || 'Attachment', contentType: clean(a?.contentType, 100), size: Number(a?.size) || 0, data };
+    });
+    if (size > RELAY_FILES) throw httpError(413, 'Files sent to other people must be under 2 MB.');
+    const short = value => value == null || JSON.stringify(value).length <= 6000 ? value || null : null;
+    const content = clean(input.content, input.ai ? 8000 : 4000);
+    if (!content && !attachments.length) throw httpError(400, 'Write a message or add a file.');
+    return { id, content, attachments, ai: !!input.ai, threadId: clean(input.threadId, 80), replyTo: short(input.replyTo), tasks: short(input.tasks), poll: short(input.poll) };
+  }
+  async function relay(me, body) {
+    if (!rate(me.id, 'relay', 120, 60e3)) throw httpError(429, 'You are sending messages too quickly.');
+    const kind = RELAY_KINDS.includes(body.kind) ? body.kind : '';
+    if (!kind) throw httpError(400, 'That cannot be sent.');
+    const item = { id: newId(), kind, at: iso(now()), from: { id: me.id, name: me.name, avatar: me.avatar || '' } };
+    let ids;
+    if (body.scopeType === 'channel') {
+      const c = await getCommunity(clean(body.communityId, 80));
+      const channel = c?.channels?.find(x => x.id === body.scopeId);
+      if (!c || !channel || !channelAccess(c, channel, me.id)) throw httpError(403, 'You are not in that channel.');
+      if (kind === 'message' && !canPost(c, channel, me.id)) throw httpError(403, 'You cannot post in this channel.');
+      Object.assign(item, { scopeType: 'channel', scopeId: channel.id, communityId: c.id });
+      item.from.role = c.members[me.id].role;
+      ids = (await recipientsForChannel(c, channel)).filter(id => id !== me.id);
+    } else {
+      const to = clean(body.to, 80);
+      const doc = await getUser(me.id);
+      if (!doc.friends.some(f => f.id === to) || await blockedBetween(me, to)) throw httpError(403, 'You can only message your friends.');
+      item.scopeType = 'dm';
+      ids = [to];
+    }
+    if (kind === 'message') item.message = relayMessage(body.message);
+    else {
+      item.messageId = clean(body.messageId, 80);
+      if (kind === 'edit') item.content = clean(body.content, 8000);
+      if (kind === 'reaction') Object.assign(item, { emoji: clean(body.emoji, 8), on: !!body.on });
+      if (kind === 'tasks') Object.assign(item, { taskId: clean(body.taskId, 80), done: !!body.done });
+      if (kind === 'vote') item.optionId = clean(body.optionId, 80);
+    }
+    if (ids.length) await deliver(ids, item);
+    return { ok: true, delivered: ids.length };
+  }
+  async function mailbox(me) {
+    const box = await read(inboxKey(me.id), { items: [] });
+    return { items: box.items.slice(0, 20), more: box.items.length > 20 };
+  }
+  async function acknowledge(me, ids) {
+    const done = new Set((Array.isArray(ids) ? ids : []).slice(0, 100).map(String));
+    await withLock(inboxKey(me.id), async () => {
+      const box = await read(inboxKey(me.id), { items: [] });
+      const items = box.items.filter(item => !done.has(item.id));
+      if (items.length !== box.items.length) await write(inboxKey(me.id), { items });
+    });
+    return { ok: true };
+  }
   async function createTicket(me) {
     const ticket = newId().replace(/-/g, '') + newId().replace(/-/g, '');
     tickets.set(ticket, { userId: me.id, exp: now() + 60e3 });
@@ -1424,7 +1503,7 @@ export function createCommunityService(deps) {
       if (body === null) return json(res, 400, { error: 'Invalid or too large request.' });
       const parts = path.slice(API.length + 1).split('/').filter(Boolean);
 
-      if (method === 'GET' && path === API + '/bootstrap') return json(res, 200, await bootstrap(me));
+      if (method === 'GET' && path === API + '/bootstrap') return json(res, 200, await bootstrap(me, u.searchParams.get('light') === '1'));
       if (method === 'GET' && path === API + '/discover') return json(res, 200, { communities: await discover(me, u.searchParams.get('q') || '') });
       if (method === 'GET' && path === API + '/users') return json(res, 200, await userSearch(me, u.searchParams.get('q') || '', u.searchParams.get('offset')));
       if (method === 'GET' && path === API + '/search') return json(res, 200, { results: await globalSearch(me, u.searchParams.get('q') || '') });
@@ -1455,6 +1534,11 @@ export function createCommunityService(deps) {
         if (!item) return json(res, 404, { error: 'Reminder not found.' });
         item.done = true; await write(K.reminders, list, 2000);
         return json(res, 200, { ok: true });
+      }
+      if (parts[0] === 'relay') {
+        if (method === 'GET') return json(res, 200, await mailbox(me));
+        if (method === 'POST' && parts[1] === 'ack') return json(res, 200, await acknowledge(me, body.ids));
+        if (method === 'POST') return json(res, 200, await relay(me, body || {}));
       }
       if (method === 'POST' && parts[0] === 'media') {
         return json(res, 201, { ok: true, attachment: await uploadMedia(me, body) });
@@ -1524,11 +1608,13 @@ export function createCommunityService(deps) {
           const code = crypto.randomBytes(6).toString('base64url').slice(0, 8);
           await write(K.invite(code), { code, communityId: id, createdBy: me.id, createdAt: iso(now()), expiresAt: iso(now() + 7 * 864e5), uses: 0, maxUses: 100 }, 1000);
           if (body.userId) {
+            if (!rate(me.id, 'invite-direct', 30, 3600e3)) throw httpError(429, 'Too many invitations. Try again later.');
             const target = await resolveUser(String(body.userId));
-            if (target) {
-              const friend = (await getUser(me.id)).friends.some(f => f.id === target.id);
-              if (friend) await notify({ ...target, email: target.email }, 'community_invite', me.name + ' invited you to ' + c.name + '.', { type: 'invite', code, communityId: id });
-            }
+            if (!target || target.id === me.id) return json(res, 404, { error: 'That Viora user was not found.' });
+            if (await blockedBetween(me, target.id)) return json(res, 403, { error: 'You cannot invite this user.' });
+            const text = me.name + ' invited you to ' + c.name + '.';
+            await deliver([target.id], { id: newId(), kind: 'invite', at: iso(now()), from: { id: me.id, name: me.name, avatar: me.avatar || '' }, code, communityId: id, text });
+            await notify({ ...target, email: target.email }, 'community_invite', text, { type: 'invite', code, communityId: id }).catch(() => {});
           }
           const inviteUrl = (siteUrl || '') + '/community.html?invite=' + encodeURIComponent(code);
           return json(res, 200, { code, url: inviteUrl, expiresAt: iso(now() + 7 * 864e5) });

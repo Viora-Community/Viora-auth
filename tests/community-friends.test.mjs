@@ -93,3 +93,28 @@ test('the people list survives a failed read and drops deleted accounts', async 
   files.delete('users/2');
   assert.deepEqual(names(await people()), ['Ann']);
 });
+
+test('a message waits on the server until the other person saves it', async () => {
+  const s = setup();
+  await s.add(A, B); await s.call(B, 'POST', `/friends/requests/${uid(A)}/accept`);
+  await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(B), message: { id: 'm1', content: 'hi' } });
+  const inbox = (await s.call(B, 'GET', '/relay')).body.items;
+  assert.equal(inbox[0].message.content, 'hi'); assert.equal(inbox[0].from.name, 'Ann');
+  await s.call(B, 'POST', '/relay/ack', { ids: [inbox[0].id] });
+  assert.equal((await s.call(B, 'GET', '/relay')).body.items.length, 0);
+  assert.ok(!JSON.stringify(s.files.get(`community/inbox/${uid(B)}.json`)).includes('hi'));
+  assert.equal((await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(C), message: { id: 'm2', content: 'yo' } })).code, 403);
+});
+
+test('anyone signed up can be invited, and only members can post to a community', async () => {
+  const s = setup();
+  const c = (await s.call(A, 'POST', '/communities', { name: 'Club' })).body.community;
+  await s.call(A, 'POST', `/communities/${c.id}/invite`, { userId: uid(B) });
+  const invite = (await s.call(B, 'GET', '/relay')).body.items[0];
+  assert.equal(invite.kind, 'invite');
+  const post = { kind: 'message', scopeType: 'channel', communityId: c.id, scopeId: c.channels[0].id, message: { id: 'm1', content: 'hello' } };
+  assert.equal((await s.call(B, 'POST', '/relay', post)).code, 403);
+  await s.call(B, 'POST', '/invites/join', { code: invite.code });
+  assert.equal((await s.call(B, 'POST', '/relay', post)).body.delivered, 1);
+  assert.equal((await s.call(A, 'GET', '/relay')).body.items[0].message.content, 'hello');
+});

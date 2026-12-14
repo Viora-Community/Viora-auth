@@ -3,7 +3,7 @@
    read keeps the copy from last time instead of dropping the person. */
 export function createPeopleList({ listKeys, getJson, now = () => Date.now(), maxAge = 10 * 60e3 }) {
   const cache = new Map(); // object key -> { row, at }
-  return async function people() {
+  async function people() {
     const keys = [];
     let token = '';
     do {
@@ -21,5 +21,7 @@ export function createPeopleList({ listKeys, getJson, now = () => Date.now(), ma
     }
     return [...cache.values()].map(x => x.row).filter(row => row?.email && row.status !== 'suspended')
       .map(row => ({ email: row.email, name: row.name || '', bio: row.bio || '', picture: row.picture || '', pictureRemoved: !!row.pictureRemoved }));
-  };
+  }
+  people.forget = key => { cache.delete(key); }; // read again after a profile change
+  return people;
 }

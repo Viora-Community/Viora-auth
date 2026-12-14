@@ -383,9 +383,10 @@ function verifyCommunityMedia(tokenValue) {
     return Buffer.from(key, 'base64url').toString();
   } catch { return ''; }
 }
+const people = createPeopleList({ listKeys, getJson });
 const community = createCommunityService({
   b2Ready, getJson, putJson, getObject, putObject, userOf, json, readBody, cors,
-  listUsers: createPeopleList({ listKeys, getJson }),
+  listUsers: people,
   getUser: email => getJson(userKey(normEmail(email))),
   generate: communityModel,
   onPost: email => (b2Ready() ? rewards.recordEvent(normEmail(email), 'community') : null),
@@ -436,6 +437,7 @@ async function deleteAccountStorageVersions(email, digest) {
     // Lookup data from the removed Personal Intelligence feature may still exist for older accounts; keep purging it on deletion.
     { prefix: `intel/${digest}.json`, exact: true },
     { prefix: `intel/${digest}.jobs.json`, exact: true },
+    { prefix: `community/inbox/${digest.slice(0, 24)}.json`, exact: true }, // undelivered Community messages
     { prefix: `planner-files/${digest}/`, exact: false },
     ...auditKeys.map(key => ({ prefix: key, exact: true }))
   ];
@@ -3062,7 +3064,7 @@ http.createServer(async (req, res) => {
         if (!record || record.status === 'suspended') return json(res, 404, { error: 'Account not found.' });
         const next = { ...record, name, ...(hasBio ? { bio } : {}), ...(hasPicture ? { picture, pictureRemoved: picture === '' } : {}), profileUpdatedAt: new Date().toISOString() };
         await putJson(key, next);
-        try { community.invalidateDirectory?.(); } catch {}
+        try { people.forget(key); community.invalidateDirectory?.(); } catch {}
         return json(res, 200, { ok: true, name: next.name || '', bio: next.bio || '', picture: next.picture || '', pictureRemoved: !!next.pictureRemoved });
         });
       } catch {
