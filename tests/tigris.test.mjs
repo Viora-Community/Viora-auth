@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFailover, createTigrisClient } from '../b2.js';
+import { createFailover, createTigrisClient, tigrisInventory } from '../b2.js';
 
 const env = { TIGRIS_ACCESS_KEY_ID: 'tid_x', TIGRIS_SECRET_ACCESS_KEY: 'tsec_y', TIGRIS_BUCKET: 'viora' };
 
@@ -51,4 +51,14 @@ test('after the copy, Tigris answers when Backblaze does not', async () => {
   assert.equal((await f.get('users/new.json')).response.status, 404);
   await f.purge('users/a.json');
   assert.equal(store.has('users/a.json'), false);
+});
+
+test('the admin view lists Tigris files without exposing the keys', async t => {
+  assert.equal((await tigrisInventory({}, null)).configured, false);
+  t.mock.method(globalThis, 'fetch', async () => new Response('<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>n2</NextContinuationToken><Contents><Key>users/a.json</Key><Size>12</Size><LastModified>2026-12-14T00:00:00Z</LastModified></Contents></ListBucketResult>', { status: 200 }));
+  const out = await tigrisInventory({ prefix: 'users/' }, createTigrisClient(env));
+  assert.equal(out.objects[0].key, 'users/a.json');
+  assert.equal(out.objects[0].size, 12);
+  assert.equal(out.nextCursor, 'n2');
+  assert.doesNotMatch(JSON.stringify(out), /tid_x|tsec_y/);
 });

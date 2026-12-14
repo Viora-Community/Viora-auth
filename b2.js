@@ -307,6 +307,17 @@ export function createTigrisClient(env = process.env) {
     name: 'Tigris', missing, requireSeed: true,
     matches: () => false,
     raw: send,
+    /** Non-secret facts for the admin page: never the access key. */
+    describe: () => ({ bucket: config.bucket, endpoint: config.endpoint.replace(/^https?:\/\//, ''), region: config.region }),
+    /** One page of files with size and date, for the read-only admin view. */
+    async listObjects(prefix = '', token = '', maxKeys = 100) {
+      const params = new URLSearchParams({ 'list-type': '2', 'max-keys': String(maxKeys) });
+      if (prefix) params.set('prefix', prefix);
+      if (token) params.set('continuation-token', token);
+      const response = await send('GET', '', null, params);
+      if (!response.ok) throw new Error(`Tigris LIST ${response.status}`);
+      return parseObjectList(await response.text());
+    },
     async deleteMarker(key) {
       if (!/^_viora-failover\/pending\/[a-f0-9]{64}\.json$/.test(key)) throw new Error('Refusing to delete a non-marker object');
       await remove(key);
@@ -326,6 +337,15 @@ export function createTigrisClient(env = process.env) {
       return parseKeyList(await response.text());
     }
   };
+}
+
+/** Read-only look inside the Tigris bucket for /admin. File contents are never returned. */
+export async function tigrisInventory({ prefix = '', cursor = '' } = {}, client = createTigrisClient()) {
+  if (!client) return { configured: false, missing: ['TIGRIS_ACCESS_KEY_ID', 'TIGRIS_SECRET_ACCESS_KEY', 'TIGRIS_BUCKET'] };
+  const info = { configured: !client.missing.length, missing: client.missing, ...client.describe() };
+  if (!info.configured) return info;
+  const page = await client.listObjects(String(prefix).slice(0, 200), String(cursor).slice(0, 2048));
+  return { ...info, objects: page.objects, nextCursor: page.truncated ? page.nextToken : '' };
 }
 
 /* ───────────── Automatic failover to the secondary account ─────────────
@@ -704,7 +724,10 @@ export async function listObjects(prefix = '', continuationToken = '', maxKeys =
   if (continuationToken) params.set('continuation-token', continuationToken);
   const response = await request('GET', '', null, params);
   if (!response.ok) throw new Error('B2 LIST OBJECTS ' + response.status);
-  const xml = await response.text();
+  return parseObjectList(await response.text());
+}
+
+function parseObjectList(xml) {
   const decode = decodeXml;
   const objects = [];
   for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
