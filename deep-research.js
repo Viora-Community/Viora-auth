@@ -564,7 +564,9 @@ export function createResearchService({
     return serial(docKey(owner, String(id)), async () => {
       const d = await loadDocument(owner, id);
       if (!d) throw new ResearchError(404, 'not_found', 'Document not found.');
-      d.lastOpenedAt = iso(); await store.putJson(docKey(owner, id), d); // opening is not an edit: updatedAt is unchanged
+      // Opening is not an edit (updatedAt is unchanged), so the open time is saved at most once an hour.
+      const opened = iso();
+      if (!(Date.parse(opened) - Date.parse(d.lastOpenedAt) < 3600e3)) { d.lastOpenedAt = opened; await store.putJson(docKey(owner, id), d); }
       const book = await loadBook(owner, d.bookId);
       const { owner: _o, ...rest } = d;
       return { ...rest, bookTitle: book?.title || '' };

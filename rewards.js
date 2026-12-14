@@ -163,9 +163,11 @@ export function createRewardsService({ getJson, putJson, grantMembership, now = 
   function settleMissions(state, config, today, { event, known = {} } = {}) {
     let changed = false;
     if (!state.missions.day || dayNumber(today) > dayNumber(state.missions.day)) {
-      if (!event) { /* nothing to reset until something happens today */ } else { state.missions = { day: today, counts: {}, done: [] }; changed = true; }
+      if (!event || !MISSIONS.some(m => m.kind === 'daily' && m.event === event && config.missions[m.id].on)) { /* nothing to reset until something is counted today */ } else { state.missions = { day: today, counts: {}, done: [] }; changed = true; }
     }
-    if (event && state.missions.day === today) { state.missions.counts[event] = nonNeg(state.missions.counts[event]) + 1; changed = true; }
+    /* Count only while a mission still needs it: counting past that would save the account on every message. */
+    const wanted = MISSIONS.some(m => m.kind === 'daily' && m.event === event && config.missions[m.id].on && !(state.missions.day === today && state.missions.done.includes(m.id)));
+    if (wanted && state.missions.day === today) { state.missions.counts[event] = nonNeg(state.missions.counts[event]) + 1; changed = true; }
     const facts = { ...known, streak7: state.longestStreak >= 7 };
     for (const m of MISSIONS) {
       const setting = config.missions[m.id];

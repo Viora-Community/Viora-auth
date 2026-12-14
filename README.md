@@ -240,6 +240,8 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 - Saving exactly the same content again within 10 minutes is skipped, on both accounts.
 - Switch off with `B2_FAILOVER_ENABLED=false`.
 
+**Tigris as the fallback.** Set `TIGRIS_ACCESS_KEY_ID`, `TIGRIS_SECRET_ACCESS_KEY` and `TIGRIS_BUCKET` (private) and Tigris takes this role instead of the second Backblaze account, which stays in use for backups only. After deploying, run "Copy existing data to the secondary" once in `/admin` while Backblaze is working; until it finishes without errors, Tigris cannot answer for files it does not have. Screens that list files still need Backblaze.
+
 ## Viora Motion (image to video)
 
 `POST /api/motion/generate` starts an image-to-video job. Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.

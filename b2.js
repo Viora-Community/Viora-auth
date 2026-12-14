@@ -6,6 +6,10 @@
 //   B2_BUCKET    bucket name (keep the bucket PRIVATE)
 //   B2_ENDPOINT  e.g. https://s3.us-west-004.backblazeb2.com  (shown on the bucket page as "Endpoint")
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
+//
+// Optional Tigris fallback, used when Backblaze does not answer:
+//   TIGRIS_ACCESS_KEY_ID, TIGRIS_SECRET_ACCESS_KEY, TIGRIS_BUCKET
+//   TIGRIS_ENDPOINT (default https://t3.storage.dev) and TIGRIS_REGION (default auto) are optional
 import crypto from 'node:crypto';
 
 // Trim: a space or newline pasted along with a value breaks the signature or the request.
@@ -42,9 +46,12 @@ const awsEncode = value => encodeURIComponent(String(value)).replace(/[!'()*]/g,
 /** One signed request, no retry. */
 async function sendOnce(config, method, key, body, queryParams, contentType) {
   const { keyId: B2_KEY_ID, appKey: B2_APP_KEY, bucket: B2_BUCKET, endpoint: ENDPOINT, region: REGION, timeoutMs = 10000 } = config;
-  const host = new URL(ENDPOINT).host;
+  const base = new URL(ENDPOINT);
+  const host = config.virtualHost === true ? B2_BUCKET + '.' + base.host : base.host;
   const objectParts = key ? key.split('/') : [];
-  const path = '/' + [B2_BUCKET, ...objectParts].map(awsEncode).join('/');
+  /* Tigris takes the bucket in the host name; Backblaze takes it as the first part of the path. */
+  const virtual = config.virtualHost === true;
+  const path = '/' + (virtual ? objectParts : [B2_BUCKET, ...objectParts]).map(awsEncode).join('/');
   const query = queryParams ? [...queryParams.entries()]
     .map(([k, v]) => [awsEncode(k), awsEncode(v)])
     .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)
@@ -69,7 +76,7 @@ async function sendOnce(config, method, key, body, queryParams, contentType) {
     Authorization: 'AWS4-HMAC-SHA256 Credential=' + B2_KEY_ID + '/' + scope + ', SignedHeaders=' + signedHeaders + ', Signature=' + signature
   };
   if (method === 'PUT' && contentType) headers['Content-Type'] = contentType;
-  const url = ENDPOINT + path + (query ? '?' + query : '');
+  const url = (virtual ? base.protocol + '//' + host : ENDPOINT) + path + (query ? '?' + query : '');
   return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(timeoutMs) });
 }
 
@@ -279,6 +286,48 @@ export function createBackupClient(prefix, env = process.env) {
   };
 }
 
+/** The Tigris fallback, or null when no TIGRIS_ variable is set. It only needs what the failover uses. */
+export function createTigrisClient(env = process.env) {
+  const value = name => String(env['TIGRIS_' + name] || '').trim();
+  if (!['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET'].some(value)) return null;
+  const missing = ['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET'].filter(name => !value(name)).map(name => 'TIGRIS_' + name);
+  const config = {
+    keyId: value('ACCESS_KEY_ID'), appKey: value('SECRET_ACCESS_KEY'), bucket: value('BUCKET'), region: value('REGION') || 'auto',
+    endpoint: (value('ENDPOINT') || 'https://t3.storage.dev').replace(/\/+$/, ''), virtualHost: true, envPrefix: 'TIGRIS_', timeoutMs: 60000
+  };
+  const send = async (...args) => {
+    if (missing.length) throw new Error('Tigris is not configured');
+    return requestWith(config, ...args);
+  };
+  const remove = async key => {
+    const response = await send('DELETE', key);
+    if (!response.ok && response.status !== 404) throw new Error(`Tigris DELETE ${response.status}`);
+  };
+  return {
+    name: 'Tigris', missing, requireSeed: true,
+    matches: () => false,
+    raw: send,
+    async deleteMarker(key) {
+      if (!/^_viora-failover\/pending\/[a-f0-9]{64}\.json$/.test(key)) throw new Error('Refusing to delete a non-marker object');
+      await remove(key);
+    },
+    async get(key) {
+      const response = await send('GET', key);
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`Tigris GET ${response.status}`);
+      return { body: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') || 'application/octet-stream' };
+    },
+    async list(keyPrefix = '', token = '') {
+      const params = new URLSearchParams({ 'list-type': '2', 'max-keys': '1000' });
+      if (keyPrefix) params.set('prefix', keyPrefix);
+      if (token) params.set('continuation-token', token);
+      const response = await send('GET', '', null, params);
+      if (!response.ok) throw new Error(`Tigris LIST ${response.status}`);
+      return parseKeyList(await response.text());
+    }
+  };
+}
+
 /* ───────────── Automatic failover to the secondary account ─────────────
    - Primary stays the default for every read and write.
    - Every write is also copied to the secondary bucket under the same name (a live mirror).
@@ -288,6 +337,7 @@ export function createBackupClient(prefix, env = process.env) {
    - A write is reported successful only if at least one account stored it. If both fail, it throws.
    Keys under backups/ and _viora-storage-test/ are never mirrored. Turn it off with B2_FAILOVER_ENABLED=false. */
 const MARKERS = '_viora-failover/pending/';
+const SEEDED = '_viora-failover/seeded.json'; // written once every existing file has been copied
 const PRIMARY_DOWN_MS = 60000;
 const SAME_SAVE_MS = 10 * 60000; // short, so a change made outside this server is not hidden for long
 const failoverStatus = status => status === 401 || status === 403 || RETRY_STATUS.has(status);
@@ -299,7 +349,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const secondaryFlag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
   const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
   const independent = !secondary.missing.length && !(secondary.sameAsPrimary?.());
-  const enabled = independent && secondaryOn && (flag ? /^(1|true|yes|on)$/i.test(flag) : true);
+  const enabled = independent && (secondaryOn || secondary.requireSeed) && (flag ? /^(1|true|yes|on)$/i.test(flag) : true);
 
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
@@ -381,6 +431,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     }
   }
 
+  /* A new fallback bucket is empty. Until the existing files are copied, "not there" must not be read as
+     "does not exist", or an outage would look like missing accounts and fresh credit balances. */
+  let seeded = false;
+  async function isSeeded() {
+    if (!seeded) seeded = (await secondary.raw('HEAD', SEEDED)).ok;
+    return seeded;
+  }
+
   async function get(key) {
     await loadMarkers();
     // The newest version is only on the secondary: read it there first.
@@ -393,6 +451,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (first.response) return { response: first.response, from: 'primary' };
     if (skipMirror(key)) throw new Error('B2 GET 503');
     const r = await secondary.raw('GET', key);
+    if (r.status === 404 && secondary.requireSeed && !(await isSeeded())) throw new Error('B2 GET 503 (existing files have not been copied to the fallback yet)');
     counters.servedBySecondary += 1;
     return { response: r, from: 'secondary' };
   }
@@ -516,6 +575,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
           }
           token = page.truncated ? page.nextToken : '';
         } while (token);
+        if (!seed.failed) {
+          const done = await secondary.raw('PUT', SEEDED, JSON.stringify({ at: new Date(now()).toISOString() }), null, 'application/json');
+          if (!done.ok) throw new Error('secondary HTTP ' + done.status);
+          seeded = true;
+        }
       } catch (error) { seed.lastError = 'listing failed: ' + (error?.message || 'error'); }
       finally { seed.running = false; seed.finishedAt = new Date(now()).toISOString(); log.log('[b2-failover] existing-data copy finished: ' + seed.copied + ' copied, ' + seed.alreadyThere + ' already there, ' + seed.failed + ' failed'); }
     })();
@@ -531,6 +595,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   const status = () => ({
     enabled,
+    fallback: secondary.name || 'Secondary Backblaze',
     reason: enabled ? '' : !independent ? (secondary.missing.length ? 'secondary_not_configured' : 'secondary_same_as_primary') : !secondaryOn ? 'secondary_switched_off' : 'failover_switched_off',
     activeForReads: enabled && primaryDown() ? 'secondary' : 'primary',
     primaryDownUntil: primaryDown() ? new Date(primaryDownUntil).toISOString() : null,
@@ -541,13 +606,23 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     existingDataCopy: { ...seed }
   });
 
-  return { get, put, del, resync, startResync, seedSecondary, status, forget: key => lastSaved.delete(key), isEnabled: () => enabled };
+  /** Removes the fallback's copy of a file that is being erased for good (account deletion). */
+  async function purge(key) {
+    if (!enabled || skipMirror(key)) return;
+    lastSaved.delete(key);
+    const r = await secondary.raw('DELETE', key);
+    if (!r.ok && r.status !== 404) throw new Error('fallback DELETE ' + r.status);
+    mirrorRetry.delete(key);
+    if (pending.has(key)) await clearMarker(key);
+  }
+
+  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => lastSaved.delete(key), isEnabled: () => enabled };
 }
 
 let failover = null;
 const getFailover = () => {
   if (!failover) {
-    const secondary = createBackupClient('B2_SECONDARY_');
+    const secondary = createTigrisClient() || createBackupClient('B2_SECONDARY_');
     secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
     failover = createFailover({ primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
   }
@@ -557,6 +632,7 @@ export const storageFailoverStatus = () => getFailover().status();
 export const resyncStorage = () => getFailover().resync();
 export const startStorageResync = interval => getFailover().startResync(interval);
 export const copyExistingDataToSecondary = () => getFailover().seedSecondary();
+export const purgeFallbackCopy = key => getFailover().purge(key);
 
 /** Read a JSON object. Returns null when it does not exist yet. Falls back to the secondary account. */
 export async function getJson(key) {

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
-import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary } from './b2.js';
+import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary, purgeFallbackCopy } from './b2.js';
 import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInfo, putObject, getObject, deleteObject, listObjectVersions, deleteObjectVersion } from './b2.js';
 import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
@@ -157,18 +157,19 @@ const userOf = async req => {
 };
 
 /* The IP address each account last connected from, shown to the administrator (see the Terms and Privacy Policy).
-   Written at most every 10 minutes per account, or when the address changes, so chatting does not write to storage on every message. */
+   Saved when the address changes, otherwise at most once a day, so using Viora does not keep rewriting the account. */
 const seenCache = new Map();
 async function recordSeen(email, ip) {
   if (!ip || !b2Ready()) return;
   const who = normEmail(email), hit = seenCache.get(who), now = Date.now();
-  if (hit && hit.ip === ip && now - hit.at < 10 * 60e3) return;
+  if (hit && hit.ip === ip && now - hit.at < 60 * 60e3) return;
   seenCache.set(who, { ip, at: now });
   try {
     const key = userKey(who);
     await withAccountLock(key, async () => {
       const rec = await getJson(key);
-      if (rec) await putJson(key, { ...rec, ...seenUpdate(rec, ip, new Date(now).toISOString()) });
+      if (!rec || (rec.lastIp === ip && now - Date.parse(rec.lastSeenAt) < 24 * 3600e3)) return;
+      await putJson(key, { ...rec, ...seenUpdate(rec, ip, new Date(now).toISOString()) });
     });
   } catch (e) { seenCache.delete(who); console.warn('Could not record the visitor address:', e?.message || e); }
 }
@@ -450,6 +451,7 @@ async function deleteAccountStorageVersions(email, digest) {
       if (!page.nextKeyMarker || !page.nextVersionIdMarker) throw new Error('storage_version_pagination_failed');
       keyMarker = page.nextKeyMarker; versionIdMarker = page.nextVersionIdMarker;
     } while (true);
+    for (const key of new Set(versions.map(item => item.key))) await purgeFallbackCopy(key); // first, while the names are still known
     for (let i = 0; i < versions.length; i += 50) {
       const results = await Promise.allSettled(versions.slice(i, i + 50).map(item => deleteObjectVersion(item.key, item.versionId)));
       if (results.some(result => result.status === 'rejected')) throw new Error('account_version_cleanup_failed');
