@@ -1071,7 +1071,6 @@ async function handlePasswordAuth(req, res, mode) {
       const fresh = (await getJson(key)) || old;
       await putJson(key, { ...fresh, accountId, lastLoginAt: stamp, logins: (fresh.logins || 0) + 1 });
     });
-    await writeAdminAudit(email, 'login_password', email, 'success');
     passwordAttempts.delete(email);
     return json(res, 200, { token: sign({ email, name: old.name || '', picture: '', accountId, sv: old.sessionVersion || 0, at: Date.now(), exp: Date.now() + 30 * 864e5 }), email, name: old.name || '', picture: '' });
   } catch (e) {
@@ -1782,7 +1781,6 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
       lastLoginAt: now, logins: ((old && old.logins) || 0) + 1
     };
     await putJson(key, rec);
-    await writeAdminAudit(user.email, 'login', user.email, 'success');
     if (!old && !tombstone && mode === 'signup') await rewardReferral(user.email, ref);
     return rec;
     });
@@ -3015,7 +3013,6 @@ http.createServer(async (req, res) => {
           return json(res, 200, result);
         }
         const result = await shop.equip(email, { kind: body.kind, itemId: body.itemId ?? null }, { unlimited });
-        await writeAdminAudit(email, 'shop_equipped', email, 'success', { kind: body.kind || null, itemId: body.itemId ?? null });
         return json(res, 200, result);
       } catch (error) {
         if (error instanceof ShopError) return json(res, error.status, { error: error.message, code: error.code, ...(error.extra || {}) });
