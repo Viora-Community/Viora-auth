@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
-import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary, purgeFallbackCopy } from './b2.js';
+import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary, purgeFallbackCopy, tigrisInventory } from './b2.js';
 import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInfo, putObject, getObject, deleteObject, listObjectVersions, deleteObjectVersion } from './b2.js';
 import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
@@ -1266,6 +1266,13 @@ async function handleAdmin(req, res, u) {
   if (await plugins.handleAdmin(req, res, u, actor, { readBody, cors, audit: writeAdminAudit })) return;
   if (path === '/api/admin/storage/accounts' && req.method === 'GET') {
     return json(res, 200, { accounts: storageTester.overview(), failover: storageFailoverStatus() });
+  }
+  if (path === '/api/admin/storage/tigris' && req.method === 'GET') {
+    try { return json(res, 200, await tigrisInventory({ prefix: u.searchParams.get('prefix') || '', cursor: u.searchParams.get('cursor') || '' })); }
+    catch (error) {
+      console.error('[admin] Tigris listing failed:', error?.message || error);
+      return json(res, 503, { error: 'Tigris did not answer. Check the TIGRIS_ settings and the server log.' });
+    }
   }
   if (path === '/api/admin/storage/failover/resync' && req.method === 'POST') {
     const result = await resyncStorage();
