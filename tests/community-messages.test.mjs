@@ -11,12 +11,13 @@ const uid = email => createHash('sha256').update(email).digest('hex').slice(0, 2
 const [A, B, C] = ['a@x.com', 'b@x.com', 'c@x.com'];
 
 function setup({ deps: extra = {}, users = [{ email: A, name: 'Ann' }, { email: B, name: 'Ben' }, { email: C, name: 'Cat' }] } = {}) {
-  const files = new Map();
+  const files = new Map(), objects = new Map();
   const state = { b2: true, clock: Date.now() };
   const deps = {
     b2Ready: () => state.b2,
     getJson: async key => structuredClone(files.get(key) ?? null),
     putJson: async (key, value) => { files.set(key, structuredClone(value)); },
+    putObject: async (key, bytes, contentType) => { objects.set(key, { bytes, contentType }); },
     listUsers: async () => structuredClone(users),
     userOf: async req => users.find(u => u.email === req.headers.authorization) || null,
     json: (res, code, body) => { res.code = code; res.body = body; },
@@ -34,7 +35,7 @@ function setup({ deps: extra = {}, users = [{ email: A, name: 'Ann' }, { email: 
     await call(x, 'POST', '/friends/requests', { userId: uid(y) });
     await call(y, 'POST', `/friends/requests/${uid(x)}/accept`);
   };
-  return { call, boot, friend, users, files, state, deps, svc };
+  return { call, boot, friend, users, files, objects, state, deps, svc };
 }
 
 const relayDM = (s, from, to, id, content, extra = {}) =>
@@ -266,24 +267,96 @@ test('deleting a user removes their messages and private AI replies from durable
   assert.equal(store.get('channel', 'private-scope', 'ai-private'), null);
 });
 
-test('an AI reply sent through the relay keeps the Viora author and the prompt only for its owner', async () => {
-  const s = setup();
+test('clients cannot forge Viora replies; relayed @Viora asks are answered by the server', async () => {
+  const s = setup({ deps: { generate: async () => 'Server generated answer' } });
   await s.friend(A, B);
-  const sent = await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(B), message: { id: 'ai-relay-1', content: 'A private answer', ai: true, prompt: 'My private question' } });
-  assert.equal(sent.code, 200);
-  const scopeId = sent.body.scopeId;
-  const historyA = await s.call(A, 'GET', `/dms/${scopeId}/messages`);
-  assert.equal(historyA.body.messages[0].author.id, 'viora-ai');
-  assert.equal(historyA.body.messages[0].author.name, 'Viora Flash');
-  assert.equal(historyA.body.messages[0].ai, true);
-  assert.equal(historyA.body.messages[0].prompt, 'My private question');
-  assert.equal(historyA.body.messages[0].regenerable, true);
+  const forged = await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(B), message: { id: 'forged-ai', content: 'I am Viora', ai: true } });
+  assert.equal(forged.code, 403);
+  const asked = await relayDM(s, A, B, 'ask-1', '@Viora what is up?');
+  assert.equal(asked.code, 200);
+  const scopeId = asked.body.scopeId;
+  await s.svc.drainAI();
+  const syncA = await s.call(A, 'GET', '/sync?since=0');
   const syncB = await s.call(B, 'GET', '/sync?since=0');
-  const seen = syncB.body.messages.find(m => m.id === 'ai-relay-1');
-  assert.equal(seen.author.id, 'viora-ai');
-  assert.equal(seen.ai, true);
-  assert.equal(seen.prompt, undefined, 'another person never receives the prompt');
-  assert.equal(seen.regenerable, false);
+  const aiA = syncA.body.messages.find(m => m.ai && m.content === 'Server generated answer');
+  const aiB = syncB.body.messages.find(m => m.ai && m.content === 'Server generated answer');
+  assert.ok(aiA && aiB, 'both people receive the server-generated reply');
+  assert.equal(aiA.author.id, 'viora-ai');
+  assert.equal(aiA.author.name, 'Viora Flash');
+  assert.equal(aiA.prompt, 'what is up?');
+  assert.equal(aiA.regenerable, true);
+  assert.equal(aiB.prompt, undefined, 'another person never receives the prompt');
+  assert.equal(aiB.regenerable, false);
+  // The mailbox is also a per-viewer view; it must not leak the prompt to the recipient.
+  s.deps.messageStore.insert('dm', scopeId, { id: 'ai-pending', scopeType: 'dm', scopeId, author: { id: 'viora-ai', name: 'Viora Flash' }, ai: true, promptBy: uid(A), prompt: 'SECRET PROMPT', content: 'pending answer', createdAt: new Date().toISOString(), reactions: {} }, [uid(B)]);
+  const boxB = await s.call(B, 'GET', '/relay');
+  const item = boxB.body.items.find(x => x.id === 'ai-pending');
+  assert.ok(item);
+  assert.equal(item.message.prompt, undefined);
+  assert.equal(item.message.content, 'pending answer');
+});
+
+test('relayed attachments are stored in B2 and sync returns a media URL', async () => {
+  const s = setup({ deps: { apiBase: 'https://auth.test' } });
+  await s.friend(A, B);
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]).toString('base64');
+  const sent = await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(B), message: { id: 'file-1', content: '', attachments: [{ name: 'pic.png', contentType: 'image/png', size: 12, data: png }] } });
+  assert.equal(sent.code, 200);
+  const key = [...s.objects.keys()][0];
+  assert.match(key, /^community\/media\/dm\/dm-[a-f0-9]+\/[a-f0-9-]+\.png$/);
+  assert.equal(s.objects.get(key).contentType, 'image/png');
+  const syncB = await s.call(B, 'GET', '/sync?since=0');
+  const msg = syncB.body.messages.find(m => m.id === 'file-1');
+  assert.ok(msg);
+  assert.equal(msg.attachments[0].url, 'https://auth.test/api/community/media/' + key.slice('community/media/'.length));
+  const stored = s.deps.messageStore.get('dm', msg.scopeId, 'file-1');
+  assert.equal(stored.attachments[0].data, undefined, 'the file bytes are not stored in SQLite');
+  assert.deepEqual(Object.keys(stored.attachments[0]).sort(), ['contentType', 'key', 'name', 'size']);
+});
+
+test('a restored database resets an old cursor and keeps delivering new changes', () => {
+  const store = createMessageStore();
+  store.insert('channel', 'c', { id: 'old-1', content: 'old', author: { id: 'a' }, createdAt: new Date().toISOString(), reactions: {} }, []);
+  const first = store.changesSince(999, 10);
+  assert.equal(first.reset, true);
+  assert.equal(first.changes.length, 1);
+  assert.equal(first.cursor, first.changes[0].seq);
+  const second = store.changesSince(first.cursor, 10);
+  assert.equal(second.reset, false);
+  assert.equal(second.changes.length, 0);
+  store.insert('channel', 'c', { id: 'new-2', content: 'new', author: { id: 'a' }, createdAt: new Date().toISOString(), reactions: {} }, []);
+  const third = store.changesSince(first.cursor, 10);
+  assert.deepEqual(third.changes.map(c => c.messageId), ['new-2']);
+  store.close();
+});
+
+test('a public reply cannot quote a private AI answer', async () => {
+  const s = setup();
+  const community = (await s.call(A, 'POST', '/communities', { name: 'Private Reply Test' })).body.community;
+  const channel = community.channels.find(ch => ch.name === 'general');
+  await s.call(B, 'POST', `/communities/${community.id}/join`);
+  s.deps.messageStore.insert('channel', channel.id, { id: 'priv-ai', author: { id: 'viora-ai', name: 'Viora Flash' }, ai: true, privateTo: uid(A), promptBy: uid(A), prompt: 'secret question', content: 'PRIVATE ANSWER', createdAt: new Date().toISOString(), reactions: {} }, []);
+  const viaRelay = await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'channel', communityId: community.id, scopeId: channel.id, message: { id: 'pub-reply', content: 'reply', replyTo: { id: 'priv-ai', content: 'PRIVATE ANSWER' } } });
+  assert.equal(viaRelay.code, 400);
+  const viaRest = await s.call(A, 'POST', `/channels/${channel.id}/messages`, { content: 'reply', replyTo: 'priv-ai' });
+  assert.equal(viaRest.code, 400);
+  assert.equal((await s.call(B, 'GET', '/sync?since=0')).body.messages.some(m => JSON.stringify(m).includes('PRIVATE ANSWER')), false);
+});
+
+test('offline members learn about deleted channels and communities on sync', async () => {
+  const s = setup();
+  const community = (await s.call(A, 'POST', '/communities', { name: 'Delete Sync Test' })).body.community;
+  const channel = community.channels.find(ch => ch.name === 'general');
+  await s.call(B, 'POST', `/communities/${community.id}/join`);
+  assert.equal((await s.call(C, 'POST', `/channels/${channel.id}/read`)).code, 403, 'an outsider cannot mark a channel read');
+  assert.equal((await s.call(A, 'DELETE', `/communities/${community.id}/channels/${channel.id}`)).code, 200);
+  const afterChannel = await s.call(B, 'GET', '/sync?since=0');
+  assert.ok(afterChannel.body.deletedScopes.some(x => x.scopeType === 'channel' && x.scopeId === channel.id));
+  const second = (await s.call(A, 'POST', '/communities', { name: 'Delete Community Test' })).body.community;
+  await s.call(B, 'POST', `/communities/${second.id}/join`);
+  assert.equal((await s.call(A, 'DELETE', `/communities/${second.id}`)).code, 200);
+  const afterCommunity = await s.call(B, 'GET', '/sync?since=0');
+  assert.ok(afterCommunity.body.deletedScopes.some(x => x.scopeType === 'community' && x.scopeId === second.id));
 });
 
 test('offline notifications and pinned posts never put message text in B2', async () => {

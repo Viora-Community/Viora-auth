@@ -113,6 +113,14 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
       PRIMARY KEY(scope_type, scope_id, user_id)
     );
     CREATE INDEX IF NOT EXISTS scope_members_user ON scope_members(user_id, scope_type, scope_id);
+    CREATE TABLE IF NOT EXISTS scope_deletes (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_type TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scope_deletes_user ON scope_deletes(user_id, scope_type, scope_id);
   `);
 
   /* Older databases created before private AI messages were indexed get the two columns added in place. */
@@ -140,8 +148,23 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
       ON m.scope_type = r.scope_type AND m.scope_id = r.scope_id AND m.message_id = r.message_id
       WHERE r.user_id = ? AND r.delivered_at IS NULL AND m.deleted = 0
       ORDER BY m.created_at ASC, m.seq ASC LIMIT ?`),
-    receiptsAny: db.prepare('SELECT scope_type, scope_id FROM receipts WHERE message_id = ? AND user_id = ? AND delivered_at IS NULL')
+    receiptsAny: db.prepare('SELECT scope_type, scope_id FROM receipts WHERE message_id = ? AND user_id = ? AND delivered_at IS NULL'),
+    scopeDelete: db.prepare('INSERT INTO scope_deletes (scope_type, scope_id, user_id, at) VALUES (?, ?, ?, ?)'),
+    scopeDeletesFor: db.prepare('SELECT scope_type, scope_id, MAX(at) AS at FROM scope_deletes WHERE user_id = ? GROUP BY scope_type, scope_id ORDER BY MAX(seq) ASC')
   };
+
+  /* Several rows change together in these operations; a crash must not leave half a message or half a deletion. */
+  function transaction(work) {
+    db.exec('BEGIN IMMEDIATE');
+    try { const result = work(); db.exec('COMMIT'); return result; }
+    catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+  }
+  function recordScopeDeletes(scopeType, scopeId, memberIds) {
+    const ids = new Set((Array.isArray(memberIds) ? memberIds : []).map(String).filter(Boolean));
+    if (!ids.size) return;
+    const at = iso(now());
+    for (const id of ids) statements.scopeDelete.run(scopeType, scopeId, id, at);
+  }
 
   const toMessage = row => {
     if (!row) return null;
@@ -154,15 +177,17 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
 
   /** Store a message once. A repeated id returns the copy already stored, so retries never duplicate. */
   function insert(scopeType, scopeId, message, recipients = []) {
-    const existing = statements.find.get(scopeType, scopeId, String(message.id));
-    if (existing) return { message: toMessage(existing), duplicate: true, seq: asNumber(existing.seq) };
-    const createdAt = Number.isFinite(Date.parse(message.createdAt)) ? new Date(Date.parse(message.createdAt)).toISOString() : iso(now());
-    const stored = { ...message, createdAt, scopeType, scopeId };
-    const info = statements.insert.run(scopeType, scopeId, String(stored.id), cipher.seal(JSON.stringify(stored)), String(stored.author?.id || ''), String(stored.privateTo || ''), String(stored.promptBy || ''), createdAt, iso(now()), stored.deleted ? 1 : 0);
-    const seq = asNumber(info.lastInsertRowid);
-    for (const id of recipients) if (id && id !== stored.author?.id) statements.receipt.run(scopeType, scopeId, String(stored.id), String(id));
-    change(scopeType, scopeId, String(stored.id), 'message');
-    return { message: { ...stored, seq }, duplicate: false, seq };
+    return transaction(() => {
+      const existing = statements.find.get(scopeType, scopeId, String(message.id));
+      if (existing) return { message: toMessage(existing), duplicate: true, seq: asNumber(existing.seq) };
+      const createdAt = Number.isFinite(Date.parse(message.createdAt)) ? new Date(Date.parse(message.createdAt)).toISOString() : iso(now());
+      const stored = { ...message, createdAt, scopeType, scopeId };
+      const info = statements.insert.run(scopeType, scopeId, String(stored.id), cipher.seal(JSON.stringify(stored)), String(stored.author?.id || ''), String(stored.privateTo || ''), String(stored.promptBy || ''), createdAt, iso(now()), stored.deleted ? 1 : 0);
+      const seq = asNumber(info.lastInsertRowid);
+      for (const id of recipients) if (id && id !== stored.author?.id) statements.receipt.run(scopeType, scopeId, String(stored.id), String(id));
+      change(scopeType, scopeId, String(stored.id), 'message');
+      return { message: { ...stored, seq }, duplicate: false, seq };
+    });
   }
 
   function get(scopeType, scopeId, messageId) {
@@ -171,13 +196,15 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
 
   /** Save an edited or deleted message. The caller has already checked who may change it. */
   function save(scopeType, scopeId, message) {
-    const current = statements.find.get(scopeType, scopeId, String(message.id));
-    if (!current) throw new MessageStoreError('Message not found.');
-    const createdAt = Number.isFinite(Date.parse(message.createdAt)) ? new Date(Date.parse(message.createdAt)).toISOString() : current.created_at;
-    statements.update.run(cipher.seal(JSON.stringify(message)), String(message.author?.id || ''), String(message.privateTo || ''), String(message.promptBy || ''), createdAt, iso(now()), message.deleted ? 1 : 0,
-      scopeType, scopeId, String(message.id));
-    change(scopeType, scopeId, String(message.id), message.deleted ? 'delete' : 'update');
-    return get(scopeType, scopeId, message.id);
+    return transaction(() => {
+      const current = statements.find.get(scopeType, scopeId, String(message.id));
+      if (!current) throw new MessageStoreError('Message not found.');
+      const createdAt = Number.isFinite(Date.parse(message.createdAt)) ? new Date(Date.parse(message.createdAt)).toISOString() : current.created_at;
+      statements.update.run(cipher.seal(JSON.stringify(message)), String(message.author?.id || ''), String(message.privateTo || ''), String(message.promptBy || ''), createdAt, iso(now()), message.deleted ? 1 : 0,
+        scopeType, scopeId, String(message.id));
+      change(scopeType, scopeId, String(message.id), message.deleted ? 'delete' : 'update');
+      return get(scopeType, scopeId, message.id);
+    });
   }
 
   function visible(message, viewerId) {
@@ -293,34 +320,43 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
 
   /** Mark every message this user can see in a chat as delivered and read. Returns the messages whose sender status changed. */
   function markScopeRead(userId, scopeType, scopeId, viewerId = userId) {
-    const at = iso(now());
-    statements.readStamp.run(scopeType, scopeId, String(userId), at);
-    /* Even when every receipt was already read, this change tells the person's other devices about the marker. */
-    change(scopeType, scopeId, '', 'read');
-    const rows = db.prepare('SELECT * FROM messages WHERE scope_type = ? AND scope_id = ? AND deleted = 0 ORDER BY created_at ASC, seq ASC').all(scopeType, scopeId);
-    const changed = [];
-    for (const row of rows) {
-      const message = toMessage(row);
-      if (!message || !visible(message, viewerId) || message.author?.id === userId) continue;
-      const receipt = statements.receiptGet.get(scopeType, scopeId, message.id, String(userId));
-      if (!receipt) continue;
-      const info = statements.markRead.run(at, at, scopeType, scopeId, message.id, String(userId));
-      if (asNumber(info.changes) > 0) {
-        change(scopeType, scopeId, message.id, 'status');
-        changed.push(message);
+    return transaction(() => {
+      const at = iso(now());
+      statements.readStamp.run(scopeType, scopeId, String(userId), at);
+      /* Even when every receipt was already read, this change tells the person's other devices about the marker. */
+      change(scopeType, scopeId, '', 'read');
+      const rows = db.prepare('SELECT * FROM messages WHERE scope_type = ? AND scope_id = ? AND deleted = 0 ORDER BY created_at ASC, seq ASC').all(scopeType, scopeId);
+      const changed = [];
+      for (const row of rows) {
+        const message = toMessage(row);
+        if (!message || !visible(message, viewerId) || message.author?.id === userId) continue;
+        const receipt = statements.receiptGet.get(scopeType, scopeId, message.id, String(userId));
+        if (!receipt) continue;
+        const info = statements.markRead.run(at, at, scopeType, scopeId, message.id, String(userId));
+        if (asNumber(info.changes) > 0) {
+          change(scopeType, scopeId, message.id, 'status');
+          changed.push(message);
+        }
       }
-    }
-    return changed;
+      return changed;
+    });
   }
 
   /** Changes after a cursor, oldest first. The caller filters them to the scopes this account may see. */
   function changesSince(since = 0, limit = MAX_CHANGES_PAGE) {
-    const from = Math.max(0, Math.floor(Number(since) || 0));
-    const rows = db.prepare('SELECT seq, scope_type, scope_id, message_id, kind FROM changes WHERE seq > ? ORDER BY seq ASC LIMIT ?').all(from, Math.max(1, Math.min(MAX_CHANGES_PAGE, Number(limit) || MAX_CHANGES_PAGE)));
+    const wanted = Math.max(0, Math.floor(Number(since) || 0));
+    const maxSeq = asNumber(db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM changes').get()?.seq);
+    /* A restored or reset database has a lower sequence than an old device cursor. Start that device from the
+       beginning instead of returning nothing forever; the client replaces its cursor when reset is true. */
+    const reset = wanted > maxSeq;
+    const from = reset ? 0 : wanted;
+    const pageSize = Math.max(1, Math.min(MAX_CHANGES_PAGE, Number(limit) || MAX_CHANGES_PAGE));
+    const rows = db.prepare('SELECT seq, scope_type, scope_id, message_id, kind FROM changes WHERE seq > ? ORDER BY seq ASC LIMIT ?').all(from, pageSize);
     return {
       changes: rows.map(row => ({ seq: asNumber(row.seq), scopeType: row.scope_type, scopeId: row.scope_id, messageId: row.message_id, kind: row.kind })),
-      cursor: rows.length ? asNumber(rows[rows.length - 1].seq) : from,
-      hasMore: rows.length >= Math.max(1, Math.min(MAX_CHANGES_PAGE, Number(limit) || MAX_CHANGES_PAGE))
+      cursor: rows.length ? asNumber(rows[rows.length - 1].seq) : (reset ? maxSeq : from),
+      hasMore: rows.length >= pageSize,
+      reset
     };
   }
 
@@ -329,32 +365,47 @@ export function createMessageStore({ file = ':memory:', secret = '', now = () =>
     return row?.read_at || '';
   }
 
+  /** Tell the members of a deleted chat that their cached copy is no longer valid. */
+  function markScopeDeleted(scopeType, scopeId, memberIds = null) {
+    const ids = memberIds || statements.scopeMembers.all(scopeType, scopeId).map(row => row.user_id);
+    recordScopeDeletes(scopeType, scopeId, ids);
+  }
+  function deletedScopesFor(userId) {
+    return statements.scopeDeletesFor.all(String(userId)).map(row => ({ scopeType: row.scope_type, scopeId: row.scope_id, at: row.at }));
+  }
+
   function deleteScope(scopeType, scopeId) {
-    db.prepare('DELETE FROM receipts WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
-    db.prepare('DELETE FROM reads WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
-    db.prepare('DELETE FROM scope_members WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
-    db.prepare('DELETE FROM messages WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
-    db.prepare('DELETE FROM changes WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+    transaction(() => {
+      markScopeDeleted(scopeType, scopeId);
+      db.prepare('DELETE FROM receipts WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+      db.prepare('DELETE FROM reads WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+      db.prepare('DELETE FROM scope_members WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+      db.prepare('DELETE FROM messages WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+      db.prepare('DELETE FROM changes WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
+    });
   }
 
   function deleteUser(userId) {
     const id = String(userId);
-    /* Messages the person wrote, and private AI replies they asked for, belong to the account. */
-    const owned = db.prepare('SELECT scope_type, scope_id, message_id FROM messages WHERE author_id = ? OR private_to = ? OR prompt_by = ?').all(id, id, id);
-    for (const row of owned) {
-      db.prepare('DELETE FROM receipts WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
-      db.prepare('DELETE FROM changes WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
-      db.prepare('DELETE FROM messages WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
-    }
-    db.prepare('DELETE FROM receipts WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM reads WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM scope_members WHERE user_id = ?').run(id);
+    transaction(() => {
+      /* Messages the person wrote, and private AI replies they asked for, belong to the account. */
+      const owned = db.prepare('SELECT scope_type, scope_id, message_id FROM messages WHERE author_id = ? OR private_to = ? OR prompt_by = ?').all(id, id, id);
+      for (const row of owned) {
+        db.prepare('DELETE FROM receipts WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
+        db.prepare('DELETE FROM changes WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
+        db.prepare('DELETE FROM messages WHERE scope_type = ? AND scope_id = ? AND message_id = ?').run(row.scope_type, row.scope_id, row.message_id);
+      }
+      db.prepare('DELETE FROM receipts WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM reads WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM scope_members WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM scope_deletes WHERE user_id = ?').run(id);
+    });
   }
 
   function close() { try { db.close(); } catch {} }
 
   return {
     insert, get, save, list, last, unreadCount, search, setMembers, members, scopesFor, pendingFor,
-    markDelivered, markDeliveredAny, markScopeRead, statusOf, messageStatus, changesSince, readAt, deleteScope, deleteUser, close,
+    markDelivered, markDeliveredAny, markScopeRead, statusOf, messageStatus, changesSince, readAt, deleteScope, markScopeDeleted, deletedScopesFor, deleteUser, close,
   };
 }
