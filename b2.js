@@ -6,14 +6,11 @@
 //   B2_BUCKET    bucket name (keep the bucket PRIVATE)
 //   B2_ENDPOINT  e.g. https://s3.us-west-004.backblazeb2.com  (shown on the bucket page as "Endpoint")
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
-//   B2_READ_CACHE_SECONDS  optional; how long a read file is reused (default 30, 0 turns it off)
+//   B2_READ_CACHE_SECONDS  optional; how long a read file is reused (default 3600, 0 turns it off)
 //   B2_CLASS_B_DAILY_CAP     optional; the primary's daily Class B cap (default 2500, 0 turns the early switch off)
 //   B2_CLASS_B_SWITCH_PERCENT  optional; how full that cap is when reads are spared (default 90)
 //
 // When the primary does not answer, the secondary account (B2_SECONDARY_*) takes over.
-// Optional Tigris fallback, used only when no secondary account is set up:
-//   TIGRIS_ACCESS_KEY_ID, TIGRIS_SECRET_ACCESS_KEY, TIGRIS_BUCKET
-//   TIGRIS_ENDPOINT (default https://t3.storage.dev) and TIGRIS_REGION (default auto) are optional
 import crypto from 'node:crypto';
 
 // Trim: a space or newline pasted along with a value breaks the signature or the request.
@@ -76,11 +73,9 @@ const classB = createClassBMeter();
 async function sendOnce(config, method, key, body, queryParams, contentType) {
   const { keyId: B2_KEY_ID, appKey: B2_APP_KEY, bucket: B2_BUCKET, endpoint: ENDPOINT, region: REGION, timeoutMs = 10000 } = config;
   const base = new URL(ENDPOINT);
-  const host = config.virtualHost === true ? B2_BUCKET + '.' + base.host : base.host;
+  const host = base.host;
   const objectParts = key ? key.split('/') : [];
-  /* Tigris takes the bucket in the host name; Backblaze takes it as the first part of the path. */
-  const virtual = config.virtualHost === true;
-  const path = '/' + (virtual ? objectParts : [B2_BUCKET, ...objectParts]).map(awsEncode).join('/');
+  const path = '/' + [B2_BUCKET, ...objectParts].map(awsEncode).join('/');
   const query = queryParams ? [...queryParams.entries()]
     .map(([k, v]) => [awsEncode(k), awsEncode(v)])
     .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)
@@ -107,7 +102,7 @@ async function sendOnce(config, method, key, body, queryParams, contentType) {
   if (method === 'PUT' && contentType) headers['Content-Type'] = contentType;
   /* Listings (no key) are Class C; downloads and HEAD on a file are Class B. */
   if (config.envPrefix === 'B2_' && key && (method === 'GET' || method === 'HEAD')) classB.count();
-  const url = (virtual ? base.protocol + '//' + host : ENDPOINT) + path + (query ? '?' + query : '');
+  const url = ENDPOINT + path + (query ? '?' + query : '');
   return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(timeoutMs) });
 }
 
@@ -317,72 +312,6 @@ export function createBackupClient(prefix, env = process.env) {
   };
 }
 
-/** The variables Tigris needs. One list is shared by the client, the admin view and the storage checks. */
-export const TIGRIS_REQUIRED_KEYS = Object.freeze(['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'BUCKET']);
-export const TIGRIS_REQUIRED_VARS = Object.freeze(TIGRIS_REQUIRED_KEYS.map(name => 'TIGRIS_' + name));
-
-/** The Tigris fallback, or null when no TIGRIS_ variable is set. It only needs what the failover uses. */
-export function createTigrisClient(env = process.env) {
-  const value = name => String(env['TIGRIS_' + name] || '').trim();
-  if (!TIGRIS_REQUIRED_KEYS.some(value)) return null;
-  const missing = TIGRIS_REQUIRED_KEYS.filter(name => !value(name)).map(name => 'TIGRIS_' + name);
-  const config = {
-    keyId: value('ACCESS_KEY_ID'), appKey: value('SECRET_ACCESS_KEY'), bucket: value('BUCKET'), region: value('REGION') || 'auto',
-    endpoint: (value('ENDPOINT') || 'https://t3.storage.dev').replace(/\/+$/, ''), virtualHost: true, envPrefix: 'TIGRIS_', timeoutMs: 60000
-  };
-  const send = async (...args) => {
-    if (missing.length) throw new Error('Tigris is not configured');
-    return requestWith(config, ...args);
-  };
-  const remove = async key => {
-    const response = await send('DELETE', key);
-    if (!response.ok && response.status !== 404) throw new Error(`Tigris DELETE ${response.status}`);
-  };
-  return {
-    name: 'Tigris', missing, requireSeed: true,
-    matches: () => false,
-    raw: send,
-    /** Non-secret facts for the admin page: never the access key. */
-    describe: () => ({ bucket: config.bucket, endpoint: config.endpoint.replace(/^https?:\/\//, ''), region: config.region }),
-    /** One page of files with size and date, for the read-only admin view. */
-    async listObjects(prefix = '', token = '', maxKeys = 100) {
-      const params = new URLSearchParams({ 'list-type': '2', 'max-keys': String(maxKeys) });
-      if (prefix) params.set('prefix', prefix);
-      if (token) params.set('continuation-token', token);
-      const response = await send('GET', '', null, params);
-      if (!response.ok) throw new Error(`Tigris LIST ${response.status}`);
-      return parseObjectList(await response.text());
-    },
-    async deleteMarker(key) {
-      if (!/^_viora-failover\/pending\/[a-f0-9]{64}\.json$/.test(key)) throw new Error('Refusing to delete a non-marker object');
-      await remove(key);
-    },
-    async get(key) {
-      const response = await send('GET', key);
-      if (response.status === 404) return null;
-      if (!response.ok) throw new Error(`Tigris GET ${response.status}`);
-      return { body: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') || 'application/octet-stream' };
-    },
-    async list(keyPrefix = '', token = '') {
-      const params = new URLSearchParams({ 'list-type': '2', 'max-keys': '1000' });
-      if (keyPrefix) params.set('prefix', keyPrefix);
-      if (token) params.set('continuation-token', token);
-      const response = await send('GET', '', null, params);
-      if (!response.ok) throw new Error(`Tigris LIST ${response.status}`);
-      return parseKeyList(await response.text());
-    }
-  };
-}
-
-/** Read-only look inside the Tigris bucket for /admin. File contents are never returned. */
-export async function tigrisInventory({ prefix = '', cursor = '' } = {}, client = createTigrisClient()) {
-  if (!client) return { configured: false, missing: [...TIGRIS_REQUIRED_VARS] };
-  const info = { configured: !client.missing.length, missing: client.missing, ...client.describe() };
-  if (!info.configured) return info;
-  const page = await client.listObjects(String(prefix).slice(0, 200), String(cursor).slice(0, 2048));
-  return { ...info, objects: page.objects, nextCursor: page.truncated ? page.nextToken : '' };
-}
-
 /* ───────────── Automatic failover to the secondary account ─────────────
    - Primary stays the default for every read and write.
    - Normal saves go only to the primary. They are not copied to the secondary while it works.
@@ -418,7 +347,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
   const independent = !secondary.missing.length && !(secondary.sameAsPrimary?.());
   const switchedOff = Boolean(flag) && !/^(1|true|yes|on)$/i.test(flag);
-  const enabled = independent && (secondaryOn || secondary.requireSeed) && !switchedOff;
+  const enabled = independent && secondaryOn && !switchedOff;
 
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
@@ -426,7 +355,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0, backedUp: 0, backupFailed: 0 };
   let markersLoaded = false;
   /* Recent saves that reached the fallback, newest first. Kept in memory only, so a restart clears it.
-     The /admin Tigris card shows this log so an operator can see whether Tigris is really saving. */
+     It is part of status(), so an operator can see whether the secondary is really saving. */
   const SAVE_LOG_SIZE = 20;
   const saveLog = [];
   let lastSave = null;
@@ -447,16 +376,22 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   /* The last content this server itself read or saved. Reused for freshMs to skip a trip to storage, and at any
      age when neither account can answer, so credits and points keep working through an outage. Every save and
      delete goes through here, so a change replaces the copy at once. Held in memory: a restart clears it. */
-  const copies = new Map(); // key -> { body, type, at }
+  const copies = new Map(); // key -> { body, type, at }; body is null for a file known not to exist
   /* Counts changes per name, so a read that overlapped a save cannot put the older content back. */
   const changes = new Map();
-  const changed = key => { changes.set(key, (changes.get(key) || 0) + 1); const copy = copies.get(key); if (copy) copy.at = -Infinity; };
-  const fromCopy = copy => ({ response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' });
-  const COPY_MAX_BYTES = 256 * 1024, COPY_MAX_FILES = 1000;
+  const changed = key => {
+    changes.set(key, (changes.get(key) || 0) + 1);
+    reading.delete(key); // a read that started before this change must not answer later callers
+    const copy = copies.get(key);
+    if (copy?.body === null) copies.delete(key); else if (copy) copy.at = -Infinity;
+  };
+  const fromCopy = copy => ({ response: copy.body === null ? new Response(null, { status: 404 }) : new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' });
+  const reading = new Map(); // key -> the read in progress, shared by everyone asking at the same moment
+  const COPY_MAX_BYTES = 256 * 1024, COPY_MAX_FILES = 2000;
   const keepCopy = (key, body, type) => {
     copies.delete(key);
-    if (skipFallback(key) || Buffer.byteLength(body) > COPY_MAX_BYTES) return;
-    copies.set(key, { body: Buffer.from(body), type: type || 'application/octet-stream', at: now() });
+    if (skipFallback(key) || (body !== null && Buffer.byteLength(body) > COPY_MAX_BYTES)) return;
+    copies.set(key, { body: body === null ? null : Buffer.from(body), type: type || 'application/octet-stream', at: now() });
     if (copies.size > COPY_MAX_FILES) copies.delete(copies.keys().next().value);
   };
 
@@ -584,6 +519,16 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     const recent = copies.get(key);
     /* Close to the cap, any copy that no save has outdated is used, however old. */
     if (recent && (now() - recent.at < freshMs || (sparing() && recent.at > -Infinity))) return fromCopy(recent);
+    let pendingRead = reading.get(key);
+    if (!pendingRead) {
+      pendingRead = load(key).finally(() => { if (reading.get(key) === pendingRead) reading.delete(key); });
+      reading.set(key, pendingRead);
+    }
+    const shared = await pendingRead;
+    return { ...shared, response: shared.response.clone() };
+  }
+
+  async function load(key) {
     const seen = changes.get(key);
     let result;
     try { result = await readStored(key); }
@@ -595,7 +540,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     const { response } = result;
     const copy = !response.ok && !switchedOff && copies.get(key); // without a fallback the refusal arrives as a response
     if (copy && await primaryRefused(response)) return fromCopy(copy);
-    if (response.status === 404) copies.delete(key);
+    if (response.status === 404) {
+      /* "No such file" is remembered too: asking again and again for a file that is not there is also a download call. */
+      copies.delete(key);
+      if (changes.get(key) === seen) keepCopy(key, null);
+    }
     else if (response.ok && !skipFallback(key)) {
       const body = Buffer.from(await response.clone().arrayBuffer());
       if (changes.get(key) === seen) {
@@ -811,7 +760,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   const status = () => {
     const reason = enabled ? '' : !independent ? (secondary.missing.length ? 'secondary_not_configured' : 'secondary_same_as_primary') : !secondaryOn ? 'secondary_switched_off' : 'failover_switched_off';
-    const provider = secondary.name || 'Secondary Backblaze';
+    const provider = 'Secondary Backblaze';
     const lastSuccess = saveLog.find(entry => entry.ok) || null;
     return {
       enabled,
@@ -851,21 +800,12 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { mirrored.delete(key); lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
 }
 
-/** Which account takes over when the primary refuses. The secondary Backblaze account comes first;
-    Tigris is used only when that account is not set up, is switched off, or is the primary again. */
-export function chooseFallback(env = process.env, primary = primaryConfig) {
-  const secondary = createBackupClient('B2_SECONDARY_', env);
-  const flag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
-  const usable = !secondary.missing.length && !secondary.matches(primary) && (!flag || /^(1|true|yes|on)$/i.test(flag));
-  return usable ? secondary : createTigrisClient(env) || secondary;
-}
-
 let failover = null;
 const getFailover = () => {
   if (!failover) {
-    const secondary = chooseFallback(process.env, primaryConfig);
+    const secondary = createBackupClient('B2_SECONDARY_', process.env);
     secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
-    const seconds = Number.parseInt(process.env.B2_READ_CACHE_SECONDS ?? '30', 10);
+    const seconds = Number.parseInt(process.env.B2_READ_CACHE_SECONDS ?? '3600', 10);
     failover = createFailover({ freshMs: seconds > 0 ? seconds * 1000 : 0, primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary, meter: classB });
   }
   return failover;

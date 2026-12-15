@@ -1,8 +1,7 @@
 // Live storage diagnostics for the admin "Storage & Backups" page: Backblaze (primary and backup)
-// and the Tigris failover fallback. Every step makes a real signed request. The only object ever
-// written or deleted is a small temporary file under _viora-storage-test/, with a fresh random name per test run.
+// Every step makes a real signed request. The only object ever written or deleted is a small temporary file under _viora-storage-test/, with a fresh random name per test run.
 import crypto from 'node:crypto';
-import { createBackupClient, createTigrisClient, TIGRIS_REQUIRED_VARS } from './b2.js';
+import { createBackupClient } from './b2.js';
 
 const TEST_PREFIX = '_viora-storage-test/';
 const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -20,38 +19,13 @@ async function providerError(response, client) {
 }
 const networkError = error => (error?.name === 'TimeoutError' ? 'Request timed out' : (error?.cause?.code || error?.message || 'Network error'));
 
-/** Tigris has S3 keys only (no Backblaze account API). This adapts it to the same test and check steps. */
-export function createTigrisTestClient(env = process.env) {
-  const base = createTigrisClient(env);
-  const client = base || {
-    name: 'Tigris',
-    missing: [...TIGRIS_REQUIRED_VARS],
-    raw: async () => { throw new Error('Tigris is not configured'); }
-  };
-  return {
-    ...client,
-    describe: () => base ? base.describe() : {
-      bucket: String(env.TIGRIS_BUCKET || '').trim(),
-      endpoint: (String(env.TIGRIS_ENDPOINT || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '') || 't3.storage.dev')
-    },
-    /** Deletes ONLY objects under the storage-test prefix. Real data can never be removed through this. */
-    async deleteTestObject(key) {
-      if (!/^_viora-storage-test\/[a-z0-9-]+\.txt$/.test(key)) throw new Error('Refusing to delete a non-test object');
-      const response = await client.raw('DELETE', key);
-      if (!response.ok && response.status !== 404) throw new Error(`Tigris DELETE ${response.status}`);
-      return response.status;
-    }
-  };
-}
-
 export function createStorageTester({ env = process.env, clients } = {}) {
   const accounts = {
     primary: { label: 'Primary Backblaze', client: clients?.primary || createBackupClient('B2_', env) },
-    secondary: { label: 'Secondary Backblaze (Backup)', client: clients?.secondary || createBackupClient('B2_SECONDARY_', env) },
-    tigris: { label: 'Tigris (fallback)', client: clients?.tigris || createTigrisTestClient(env) }
+    secondary: { label: 'Secondary Backblaze (Backup)', client: clients?.secondary || createBackupClient('B2_SECONDARY_', env) }
   };
-  const last = { primary: {}, secondary: {}, tigris: {} };
-  const pending = { primary: null, secondary: null, tigris: null }; // key + hash of the test file awaiting download/delete
+  const last = { primary: {}, secondary: {} };
+  const pending = { primary: null, secondary: null }; // key + hash of the test file awaiting download/delete
 
   const step = async (id, name, fn) => {
     const started = Date.now();
@@ -67,7 +41,6 @@ export function createStorageTester({ env = process.env, clients } = {}) {
 
   const steps = {
     async connection(id, client) {
-      /* Tigris has no Backblaze account API: one signed list request proves the key and the bucket. */
       if (typeof client.inspectAccount !== 'function') {
         return [await step(id, 'bucketAccess', async () => {
           const r = await client.raw('GET', '', null, new URLSearchParams({ 'list-type': '2', 'max-keys': '1' }));
@@ -162,66 +135,10 @@ export function createStorageTester({ env = process.env, clients } = {}) {
   }
 
 
-  /** Tigris uses S3 keys, so there is no Backblaze account API to ask. Checks the variables and makes one live list call. Writes nothing. */
-  async function diagnoseTigris(account) {
-    const checks = [];
-    const add = (setting, variable, status, message, fix = '') => checks.push({ setting, variable, status, message, fix });
-    const client = account.client;
-    const rawValue = name => String(env['TIGRIS_' + name] ?? '');
-    const hygiene = (label, name) => {
-      const text = rawValue(name), variable = 'TIGRIS_' + name;
-      if (/^\s*["'`]|["'`]\s*$/.test(text)) add(label, variable, 'wrong', 'The value starts or ends with a quote mark.', 'Remove the quotes. Render values are pasted without quotes.');
-      else if (text !== text.trim()) add(label, variable, 'warning', 'The value has a space or line break before or after it.', 'Re-paste the value without spaces. (The server trims it, so this alone is not the problem.)');
-    };
-    const required = [
-      ['Access key ID', 'ACCESS_KEY_ID', 'Copy the access key ID from the Tigris dashboard → Access keys.'],
-      ['Secret access key', 'SECRET_ACCESS_KEY', 'Copy the secret access key from the Tigris dashboard → Access keys. It is shown only once.'],
-      ['Bucket name', 'BUCKET', 'Set the private Tigris bucket name.']
-    ];
-    for (const [label, name, hint] of required) {
-      const variable = 'TIGRIS_' + name, text = rawValue(name).trim();
-      if (!text) { add(label, variable, 'missing', 'Not set.', hint); continue; }
-      hygiene(label, name);
-      if (name === 'BUCKET') add(label, variable, 'ok', `"${text}" will be used.`);
-      else add(label, variable, 'ok', `Set (${text.length} characters).`);
-    }
-    const endpointRaw = rawValue('ENDPOINT'), endpoint = endpointRaw.trim().replace(/\/+$/, ''), endpointVar = 'TIGRIS_ENDPOINT';
-    if (!endpointRaw.trim()) add('Endpoint', endpointVar, 'ok', 'Not set. The default https://t3.storage.dev is used.');
-    else {
-      hygiene('Endpoint', 'ENDPOINT');
-      let url = null;
-      try { url = new URL(endpoint); } catch {}
-      if (!url || url.protocol !== 'https:') add('Endpoint', endpointVar, 'wrong', 'It is not a full https:// address.', 'Set TIGRIS_ENDPOINT to https://t3.storage.dev, or delete it.');
-      else add('Endpoint', endpointVar, 'ok', `Requests go to ${endpoint}.`);
-    }
-    const region = rawValue('REGION').trim();
-    add('Region', 'TIGRIS_REGION', 'ok', region ? `Set to "${region}".` : 'Not set. The default auto is used.');
-    if (!client.missing.length) {
-      try {
-        const r = await client.raw('GET', '', null, new URLSearchParams({ 'list-type': '2', 'max-keys': '1' }));
-        if (r.ok) { await r.arrayBuffer().catch(() => {}); add('Live bucket access', '', 'ok', 'The app can open the Tigris bucket.'); }
-        else {
-          const said = await providerError(r, client);
-          if (r.status === 401 || r.status === 403) add('Live bucket access', 'TIGRIS_ACCESS_KEY_ID / TIGRIS_SECRET_ACCESS_KEY', 'wrong', 'Tigris refused the key: ' + said, 'Check both key values in the Tigris dashboard → Access keys, or create a new key and paste both.');
-          else if (r.status === 404 || /NoSuchBucket/i.test(said)) add('Live bucket access', 'TIGRIS_BUCKET', 'wrong', 'Tigris said: ' + said, 'Set TIGRIS_BUCKET to the exact bucket name in your Tigris project. The bucket must be private.');
-          else if (r.status === 301 || r.status === 307 || r.status === 400) add('Live bucket access', 'TIGRIS_ENDPOINT', 'wrong', 'Tigris said: ' + said, 'Check TIGRIS_ENDPOINT (default https://t3.storage.dev) and TIGRIS_REGION (default auto).');
-          else add('Live bucket access', '', 'wrong', 'Tigris is not available right now: ' + said, 'No saved value is at fault. Wait and try again. If it continues, check the Render log for the auth service.');
-        }
-      } catch (error) {
-        const code = error?.cause?.code || error?.code || '';
-        if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') add('Live bucket access', 'TIGRIS_ENDPOINT', 'wrong', 'The Tigris host could not be found: ' + networkError(error), 'Check that TIGRIS_ENDPOINT is https://t3.storage.dev, or delete it to use the default.');
-        else add('Live bucket access', '', 'wrong', 'Could not connect: ' + networkError(error), 'No saved value is at fault. This looks like a network or Tigris problem; try again.');
-      }
-    }
-    const bad = checks.filter(c => c.status === 'wrong' || c.status === 'missing');
-    return { account: 'tigris', label: account.label, ok: bad.length === 0, toFix: [...new Set(bad.map(c => c.variable).filter(Boolean))], checks, checkedAt: new Date().toISOString() };
-  }
-
   /** Checks every setting of one account and says which variable is wrong and what to put in it. Writes nothing. */
   async function diagnose(id) {
     const account = accounts[id];
     if (!account) throw Object.assign(new Error('Unknown account'), { status: 400 });
-    if (id === 'tigris') return diagnoseTigris(account);
     const client = account.client, cfg = client.settings();
     const checks = [];
     const add = (setting, variable, status, message, fix = '') => checks.push({ setting, variable, status, message, fix });
@@ -330,8 +247,7 @@ export function createStorageTester({ env = process.env, clients } = {}) {
     const shared = !p.missing.length && !s.missing.length && s.sharesAccountWith(p);
     return Object.entries(accounts).map(([id, { label, client }]) => ({
       id, label, configured: !client.missing.length, missing: client.missing,
-      warning: id === 'secondary' && shared ? 'The secondary uses the same key ID or bucket as the primary, so it is not an independent backup.'
-        : id === 'tigris' && client.missing.length && client.missing.length < TIGRIS_REQUIRED_VARS.length ? 'Some TIGRIS_ variables are set. Add the missing ones to make Tigris the fallback.' : '',
+      warning: id === 'secondary' && shared ? 'The secondary uses the same key ID or bucket as the primary, so it is not an independent backup.' : '',
       info: client.missing.length ? null : client.describe(),
       pendingTestFile: Boolean(pending[id]),
       last: last[id]

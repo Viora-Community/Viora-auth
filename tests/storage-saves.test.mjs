@@ -71,3 +71,22 @@ test('a recent file is reused, and a save or delete replaces it at once', async 
   await f.del('users/a.json');
   assert.equal((await f.get('users/a.json')).response.status, 404);
 });
+
+test('a polled file, present or missing, costs one download an hour', async () => {
+  let clock = 0, reads = 0;
+  const f = createFailover({
+    env: {}, freshMs: 3600e3, now: () => clock, secondary: { missing: ['X'] },
+    primarySend: async (method, key) => {
+      if (method !== 'GET') return new Response('');
+      reads += 1;
+      return key === 'there.json' ? new Response('1') : new Response(null, { status: 404 });
+    }
+  });
+  for (let i = 0; i < 120; i++) { clock += 30e3; await f.get('missing.json'); }
+  assert.equal(reads, 1);
+  await f.put('missing.json', '2', 'text/plain');
+  assert.equal(await (await f.get('missing.json')).response.text(), '2');
+  const [a, b] = await Promise.all([f.get('there.json'), f.get('there.json')]);
+  assert.equal(await a.response.text() + await b.response.text(), '11');
+  assert.equal(reads, 2, 'two requests at once share one download');
+});
