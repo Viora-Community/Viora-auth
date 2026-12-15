@@ -181,7 +181,7 @@ export function createPluginService({
    * Runs one action for one person. Never throws: the result is { ok:true, data } | { ok:false, error } | { ok:false, needsConfirmation } | { ok:false, notConnected }.
    * Writes are never run on the first request: they come back as needsConfirmation and run only when the person confirms.
    */
-  async function execute({ user, pluginId, actionId, input, confirmed = false, source = 'ui' }) {
+  async function execute({ user, pluginId, actionId, input, confirmed = false, source = 'ui', onProgress }) {
     const started = now();
     const found = await findPlugin(pluginId);
     const mod = found?.mod;
@@ -213,6 +213,8 @@ export function createPluginService({
         return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), ...(action.preview ? { preview: action.preview(clean) } : {}), ...(action.requireText ? { requireText: action.requireText(clean) } : {}), expiresInSeconds: 600 }, status: 202 };
       }
       const ctx = contextFor(uid, mod);
+      /* Long actions may report how far they are; a failing listener never fails the action. */
+      ctx.progress = value => { try { onProgress?.(value); } catch { /* the browser went away */ } };
       const result = await action.execute(ctx, clean);
       const data = project(action.output, result);
       await record(uid, mod, action, true, now() - started, { source, target });
