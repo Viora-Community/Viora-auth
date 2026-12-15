@@ -22,7 +22,7 @@ function setup(env = {}) {
   const p = fakeBucket(), s = fakeBucket();
   let clock = 1_000_000;
   const secondary = {
-    name: 'Tigris', missing: [], sameAsPrimary: () => false,
+    missing: [], sameAsPrimary: () => false,
     raw: (...a) => s.send(...a),
     deleteMarker: async key => { s.objects.delete(key); },
     get: async key => { const o = s.objects.get(key); return o ? { body: o.body, contentType: o.type } : null; },
@@ -133,7 +133,7 @@ test('the fallback save log shows only saves that used the fallback', async () =
   p.fail(403);
   await fo.put('users/b.json', '{"v":2}', 'application/json');
   let saves = fo.status().saves;
-  assert.equal(saves.provider, 'Tigris');
+  assert.equal(saves.provider, 'Secondary Backblaze');
   assert.equal(saves.recent[0].key, 'users/b.json');
   assert.equal(saves.recent[0].op, 'put');
   assert.equal(saves.recent[0].ok, true);
@@ -153,7 +153,7 @@ test('the fallback log is bounded and marks a switched-off failover', async () =
   const { p, fo } = setup();
   p.fail(403);
   for (let i = 0; i < 25; i++) await fo.put('users/' + i + '.json', '{"i":' + i + '}', 'application/json');
-  assert.equal(fo.status().saves.provider, 'Tigris');
+  assert.equal(fo.status().saves.provider, 'Secondary Backblaze');
   assert.equal(fo.status().saves.recent.length, 20, 'only the newest 20 are kept');
 
   const off = setup({ B2_FAILOVER_ENABLED: 'false' });

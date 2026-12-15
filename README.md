@@ -230,7 +230,7 @@ Things to know:
 
 ## Automatic storage failover
 
-A file that was just read or saved is reused from memory for `B2_READ_CACHE_SECONDS` (default 30, `0` turns it off).
+A file that was just read or saved is reused from memory for `B2_READ_CACHE_SECONDS` (default 3600, `0` turns it off), and so is the fact that a file does not exist. Every save and delete goes through the server and updates that copy at once. A file changed by hand in the Backblaze website is noticed after this time, or after a restart.
 
 If neither account can answer a read, the server uses its own latest copy of the file, held in memory (lost on restart). A file that is missing on the fallback is reported missing only after a listing of the primary (Class C) confirms it does not exist; otherwise the request fails, so a blank record can never replace a real one.
 
@@ -249,8 +249,6 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 - Normal saves made after that copy are not copied to the secondary. During an outage, only files written during that outage are read from the secondary. Older standby copies are not served because they may be stale or deleted. This is the trade-off of primary-only saving.
 - Saving exactly the same content again within 10 minutes is skipped on the primary.
 - Switch off with `B2_FAILOVER_ENABLED=false`.
-
-**Tigris as the fallback.** Set `TIGRIS_ACCESS_KEY_ID`, `TIGRIS_SECRET_ACCESS_KEY` and `TIGRIS_BUCKET` (private) and Tigris takes this role only when the second Backblaze account is not set up, is switched off, or is the same as the primary. A working second Backblaze account always comes first. `TIGRIS_ENDPOINT` (default `https://t3.storage.dev`) and `TIGRIS_REGION` (default `auto`) are optional. After deploying, open Admin → Storage: the read-only "Tigris bucket" card lists names, sizes and dates (never file contents or keys) and a "Fallback saves" log of the last 20 saves made during failover with each result. That log is kept in server memory and resets when the server restarts. If failover is off, the log says so instead of pretending saves are coming. The one-off copy of existing files also appears in the log. In "Storage & Backups" the Tigris card lists any missing variable, "Check configuration" verifies the settings and "Run Full Storage Test" writes, reads and deletes one test file. Then run "Copy existing data to the fallback" once while Backblaze is working to keep a backup snapshot. Normal saves after that copy stay on the primary. During an outage, only files written during that outage are served from Tigris; older copies are not served because they may be stale or deleted. The app's own screens that list files still need Backblaze.
 
 ## Viora Motion (image to video)
 
