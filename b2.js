@@ -7,6 +7,8 @@
 //   B2_ENDPOINT  e.g. https://s3.us-west-004.backblazeb2.com  (shown on the bucket page as "Endpoint")
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
 //   B2_READ_CACHE_SECONDS  optional; how long a read file is reused (default 30, 0 turns it off)
+//   B2_CLASS_B_DAILY_CAP     optional; the primary's daily Class B cap (default 2500, 0 turns the early switch off)
+//   B2_CLASS_B_SWITCH_PERCENT  optional; how full that cap is when reads are spared (default 90)
 //
 // When the primary does not answer, the secondary account (B2_SECONDARY_*) takes over.
 // Optional Tigris fallback, used only when no secondary account is set up:
@@ -45,6 +47,31 @@ const decodeXml = value => String(value).replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|l
 });
 
 const awsEncode = value => encodeURIComponent(String(value)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+/* Backblaze has no call that reports how much of a cap is used, so the primary's Class B requests (file reads)
+   are counted here. Caps reset at midnight GMT. */
+export function createClassBMeter({ env = process.env, now = () => Date.now() } = {}) {
+  const read = (name, fallback) => {
+    const text = String(env[name] ?? '').trim(), n = Number(text);
+    return text && Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const cap = read('B2_CLASS_B_DAILY_CAP', 2500);
+  const percent = Math.min(100, read('B2_CLASS_B_SWITCH_PERCENT', 90));
+  const switchAt = Math.floor(cap * percent / 100);
+  let day = '', used = 0;
+  const roll = () => {
+    const today = new Date(now()).toISOString().slice(0, 10);
+    if (today !== day) { day = today; used = 0; }
+  };
+  return {
+    count() { roll(); used += 1; },
+    /** Adds what an earlier run of the server counted today. */
+    restore(saved) { roll(); if (saved?.day === day && Number.isFinite(saved.used) && saved.used > 0) used += saved.used; },
+    over() { roll(); return cap > 0 && used >= switchAt; },
+    state() { roll(); return { day, used, cap, switchAt }; }
+  };
+}
+const classB = createClassBMeter();
+
 /** One signed request, no retry. */
 async function sendOnce(config, method, key, body, queryParams, contentType) {
   const { keyId: B2_KEY_ID, appKey: B2_APP_KEY, bucket: B2_BUCKET, endpoint: ENDPOINT, region: REGION, timeoutMs = 10000 } = config;
@@ -78,6 +105,8 @@ async function sendOnce(config, method, key, body, queryParams, contentType) {
     Authorization: 'AWS4-HMAC-SHA256 Credential=' + B2_KEY_ID + '/' + scope + ', SignedHeaders=' + signedHeaders + ', Signature=' + signature
   };
   if (method === 'PUT' && contentType) headers['Content-Type'] = contentType;
+  /* Listings (no key) are Class C; downloads and HEAD on a file are Class B. */
+  if (config.envPrefix === 'B2_' && key && (method === 'GET' || method === 'HEAD')) classB.count();
   const url = (virtual ? base.protocol + '//' + host : ENDPOINT) + path + (query ? '?' + query : '');
   return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(timeoutMs) });
 }
@@ -362,6 +391,8 @@ export async function tigrisInventory({ prefix = '', cursor = '' } = {}, client 
      object in the secondary bucket) and copied back to the primary once it recovers.
    - During an outage, only those writes made during the outage are readable from the secondary.
      Older standby copies are not served because they may be stale or deleted.
+   - Before the primary's daily Class B cap is reached (90% by default), reads are spared: the server's own copy
+     is used at any age, and files saved or read from then on are also backed up to the secondary and read there.
    - A write is reported successful only if at least one account stored it. If both fail, it throws.
    Keys under backups/ and _viora-storage-test/ never use the secondary. Turn it off with B2_FAILOVER_ENABLED=false.
    Existing files need one copy to the secondary (Admin → Copy existing data) before an outage. */
@@ -378,8 +409,10 @@ async function primaryRefused(response) {
 }
 const skipFallback = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
 const markerKey = key => MARKERS + sha256(key) + '.json';
+const USAGE_KEY = '_viora-failover/class-b.json';
+const USAGE_SAVE_EVERY = 100;
 
-export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now(), freshMs = 0 } = {}) {
+export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now(), freshMs = 0, meter = null } = {}) {
   const flag = String(env.B2_FAILOVER_ENABLED ?? '').trim();
   const secondaryFlag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
   const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
@@ -390,7 +423,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
   const deleteRetry = new Set();  // keys deleted on the primary whose older standby copy still needs deleting
-  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0 };
+  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0, backedUp: 0, backupFailed: 0 };
   let markersLoaded = false;
   /* Recent saves that reached the fallback, newest first. Kept in memory only, so a restart clears it.
      The /admin Tigris card shows this log so an operator can see whether Tigris is really saving. */
@@ -481,11 +514,63 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     } catch (error) { markersLoaded = false; log.error('[b2-failover] could not read resync markers: ' + (error?.message || 'error')); }
   }
 
+  /* Keys whose secondary copy is the same as the primary's, so reading it there is safe. Held in memory. */
+  const mirrored = new Set();
+  const sparing = () => Boolean(meter?.over());
+
+  /* One secondary write at a time per name, so a late backup cannot land on top of a newer save. */
+  const standbyQueue = new Map();
+  function onStandby(key, task) {
+    const run = (standbyQueue.get(key) || Promise.resolve()).then(task);
+    const tail = run.catch(() => {}).then(() => { if (standbyQueue.get(key) === tail) standbyQueue.delete(key); });
+    standbyQueue.set(key, tail);
+    return run;
+  }
+
+  /** Back up content the primary holds. `version` is the change count it belongs to; a newer change cancels it.
+      Never fails the caller. */
+  async function backUp(key, body, contentType, version) {
+    if (!enabled || skipFallback(key) || !sparing()) return;
+    try {
+      await onStandby(key, async () => {
+        if (changes.get(key) !== version) return;
+        const r = await secondary.raw('PUT', key, body, null, contentType);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        if (changes.get(key) !== version) return;
+        mirrored.add(key);
+        counters.backedUp += 1;
+      });
+    } catch (error) {
+      counters.backupFailed += 1;
+      log.error('[b2-failover] backup to the secondary failed (' + (error?.message || 'error') + ')');
+    }
+  }
+
+  /* The read count is kept on the secondary (uploads are free), so a restart does not start again from zero. */
+  let usageRestored = false, usageSaved = 0;
+  async function syncUsage() {
+    if (!enabled || !meter) return;
+    try {
+      if (!usageRestored) {
+        usageRestored = true;
+        const stored = await secondary.get(USAGE_KEY);
+        if (stored) meter.restore(JSON.parse(stored.body.toString('utf8')));
+        usageSaved = meter.state().used;
+      }
+      const { day, used } = meter.state();
+      if (used < usageSaved) usageSaved = 0; // a new day
+      if (used - usageSaved < USAGE_SAVE_EVERY) return;
+      usageSaved = used;
+      await secondary.raw('PUT', USAGE_KEY, JSON.stringify({ day, used }), null, 'application/json');
+    } catch (error) { log.error('[b2-failover] could not sync the read count (' + (error?.message || 'error') + ')'); }
+  }
+
   /** Remove an older standby copy after the primary object is deleted. Best effort; resync retries failures. */
   async function clearStandby(key) {
     if (!enabled || skipFallback(key)) return;
+    mirrored.delete(key);
     try {
-      const r = await secondary.raw('DELETE', key);
+      const r = await onStandby(key, () => secondary.raw('DELETE', key));
       if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
       deleteRetry.delete(key);
     } catch (error) {
@@ -495,8 +580,10 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   }
 
   async function get(key) {
+    await syncUsage();
     const recent = copies.get(key);
-    if (recent && now() - recent.at < freshMs) return fromCopy(recent);
+    /* Close to the cap, any copy that no save has outdated is used, however old. */
+    if (recent && (now() - recent.at < freshMs || (sparing() && recent.at > -Infinity))) return fromCopy(recent);
     const seen = changes.get(key);
     let result;
     try { result = await readStored(key); }
@@ -511,7 +598,12 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (response.status === 404) copies.delete(key);
     else if (response.ok && !skipFallback(key)) {
       const body = Buffer.from(await response.clone().arrayBuffer());
-      if (changes.get(key) === seen) keepCopy(key, body, response.headers.get('content-type'));
+      if (changes.get(key) === seen) {
+        const type = response.headers.get('content-type') || 'application/octet-stream';
+        keepCopy(key, body, type);
+        /* The bytes are already here, so backing them up costs the primary nothing more. */
+        if (result.from === 'primary' && !mirrored.has(key)) await backUp(key, body, type, seen);
+      }
     }
     return result;
   }
@@ -527,10 +619,15 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       await r.arrayBuffer().catch(() => {});
       throw new Error('B2 GET 503 (the newest version is on the secondary, which cannot be read)');
     }
+    if (enabled && mirrored.has(key) && (sparing() || primaryDown())) {
+      const backup = await secondary.raw('GET', key).catch(() => null);
+      if (backup?.ok) { counters.servedBySecondary += 1; return { response: backup, from: 'secondary' }; }
+    }
     const first = await tryPrimary('GET', key);
     if (first.response) return { response: first.response, from: 'primary' };
     if (skipFallback(key)) throw new Error('B2 GET 503');
     const r = await secondary.raw('GET', key);
+    if (r.ok && mirrored.has(key)) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
     if (r.status === 404) {
       /* Missing on the secondary does not mean missing: it only holds outage saves. Saying "no such file" for one
          the primary has would start a blank record that is later copied over the real one. Listing is a
@@ -547,6 +644,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   }
 
   async function put(key, body, contentType) {
+    await syncUsage();
     await loadMarkers();
     const hash = sha256(body), last = lastSaved.get(key);
     if (last && last.hash === hash && now() - last.at < SAME_SAVE_MS && !pending.has(key)) {
@@ -555,18 +653,22 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     }
     lastSaved.delete(key); // until this save succeeds, what is stored is not known
     changed(key);
+    mirrored.delete(key);
+    const version = changes.get(key);
     const first = await tryPrimary('PUT', key, body, contentType);
     if (first.response) {
       if (!first.response.ok) return { response: first.response };
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
       if (!skipFallback(key)) remember(key, hash);
+      const latest = changes.get(key) === version;
       changed(key);
       keepCopy(key, body, contentType);
+      if (latest) await backUp(key, body, contentType, changes.get(key));
       return { response: first.response, stored: 'primary' };
     }
     if (skipFallback(key)) throw new Error('B2 PUT 503');
     const started = Date.now();
-    const r = await secondary.raw('PUT', key, body, null, contentType);
+    const r = await onStandby(key, () => secondary.raw('PUT', key, body, null, contentType));
     if (!r.ok) {
       recordSave(saveEntry(key, 'put', false, 'fallback-only', Date.now() - started, 'HTTP ' + r.status));
       throw new Error('B2 PUT ' + r.status + ' (primary and secondary both failed)');
@@ -589,6 +691,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     await loadMarkers();
     lastSaved.delete(key);
     copies.delete(key);
+    mirrored.delete(key);
     const first = await tryPrimary('DELETE', key);
     if (first.response) {
       if (!first.response.ok && first.response.status !== 404) return { response: first.response };
@@ -598,7 +701,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     }
     if (skipFallback(key)) throw new Error('B2 DELETE 503');
     const started = Date.now();
-    const r = await secondary.raw('DELETE', key);
+    const r = await onStandby(key, () => secondary.raw('DELETE', key));
     if (!r.ok && r.status !== 404) {
       recordSave(saveEntry(key, 'delete', false, 'fallback-only', Date.now() - started, 'HTTP ' + r.status));
       throw new Error('B2 DELETE ' + r.status + ' (primary and secondary both failed)');
@@ -720,6 +823,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       waitingToCopyBackToPrimary: pending.size,
       waitingToDeleteFromStandby: deleteRetry.size,
       counters: { ...counters },
+      classB: meter ? { ...meter.state(), sparingReads: sparing(), backedUpFiles: mirrored.size } : null,
       saves: {
         provider, enabled, reason,
         lastSave: lastSave ? { ...lastSave } : null,
@@ -737,13 +841,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     lastSaved.delete(key);
     changed(key);
     copies.delete(key);
-    const r = await secondary.raw('DELETE', key);
+    mirrored.delete(key);
+    const r = await onStandby(key, () => secondary.raw('DELETE', key));
     if (!r.ok && r.status !== 404) throw new Error('fallback DELETE ' + r.status);
     deleteRetry.delete(key);
     if (pending.has(key)) await clearMarker(key);
   }
 
-  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
+  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { mirrored.delete(key); lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
 }
 
 /** Which account takes over when the primary refuses. The secondary Backblaze account comes first;
@@ -761,7 +866,7 @@ const getFailover = () => {
     const secondary = chooseFallback(process.env, primaryConfig);
     secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
     const seconds = Number.parseInt(process.env.B2_READ_CACHE_SECONDS ?? '30', 10);
-    failover = createFailover({ freshMs: seconds > 0 ? seconds * 1000 : 0, primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
+    failover = createFailover({ freshMs: seconds > 0 ? seconds * 1000 : 0, primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary, meter: classB });
   }
   return failover;
 };
