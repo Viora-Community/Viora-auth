@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFailover, createTigrisClient, tigrisInventory } from '../b2.js';
+import { chooseFallback, createFailover, createTigrisClient, tigrisInventory } from '../b2.js';
 
 const env = { TIGRIS_ACCESS_KEY_ID: 'tid_x', TIGRIS_SECRET_ACCESS_KEY: 'tsec_y', TIGRIS_BUCKET: 'viora' };
 
@@ -64,4 +64,14 @@ test('the admin view lists Tigris files without exposing the keys', async t => {
   assert.equal(out.objects[0].size, 12);
   assert.equal(out.nextCursor, 'n2');
   assert.doesNotMatch(JSON.stringify(out), /tid_x|tsec_y/);
+});
+
+test('the secondary Backblaze account comes before Tigris', () => {
+  const primary = { keyId: 'p', bucket: 'main', endpoint: 'https://s3.us-west-004.backblazeb2.com' };
+  const tigris = { TIGRIS_ACCESS_KEY_ID: 'a', TIGRIS_SECRET_ACCESS_KEY: 'b', TIGRIS_BUCKET: 'c' };
+  const second = { B2_SECONDARY_KEY_ID: 's', B2_SECONDARY_APP_KEY: 'k', B2_SECONDARY_BUCKET: 'backup', B2_SECONDARY_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com' };
+  assert.equal(chooseFallback({ ...tigris, ...second }, primary).envPrefix, 'B2_SECONDARY_');
+  assert.equal(chooseFallback(tigris, primary).name, 'Tigris');
+  assert.equal(chooseFallback({ ...tigris, ...second, B2_SECONDARY_ENABLED: 'false' }, primary).name, 'Tigris');
+  assert.equal(chooseFallback({ ...tigris, ...second, B2_SECONDARY_KEY_ID: 'p' }, primary).name, 'Tigris');
 });

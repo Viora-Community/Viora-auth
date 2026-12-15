@@ -7,7 +7,8 @@
 //   B2_ENDPOINT  e.g. https://s3.us-west-004.backblazeb2.com  (shown on the bucket page as "Endpoint")
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
 //
-// Optional Tigris fallback, used when Backblaze does not answer:
+// When the primary does not answer, the secondary account (B2_SECONDARY_*) takes over.
+// Optional Tigris fallback, used only when no secondary account is set up:
 //   TIGRIS_ACCESS_KEY_ID, TIGRIS_SECRET_ACCESS_KEY, TIGRIS_BUCKET
 //   TIGRIS_ENDPOINT (default https://t3.storage.dev) and TIGRIS_REGION (default auto) are optional
 import crypto from 'node:crypto';
@@ -662,10 +663,19 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => lastSaved.delete(key), isEnabled: () => enabled };
 }
 
+/** Which account takes over when the primary refuses. The secondary Backblaze account comes first;
+    Tigris is used only when that account is not set up, is switched off, or is the primary again. */
+export function chooseFallback(env = process.env, primary = primaryConfig) {
+  const secondary = createBackupClient('B2_SECONDARY_', env);
+  const flag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
+  const usable = !secondary.missing.length && !secondary.matches(primary) && (!flag || /^(1|true|yes|on)$/i.test(flag));
+  return usable ? secondary : createTigrisClient(env) || secondary;
+}
+
 let failover = null;
 const getFailover = () => {
   if (!failover) {
-    const secondary = createTigrisClient() || createBackupClient('B2_SECONDARY_');
+    const secondary = chooseFallback(process.env, primaryConfig);
     secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
     failover = createFailover({ primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
   }
