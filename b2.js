@@ -6,6 +6,7 @@
 //   B2_BUCKET    bucket name (keep the bucket PRIVATE)
 //   B2_ENDPOINT  e.g. https://s3.us-west-004.backblazeb2.com  (shown on the bucket page as "Endpoint")
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
+//   B2_READ_CACHE_SECONDS  optional; how long a read file is reused (default 30, 0 turns it off)
 //
 // When the primary does not answer, the secondary account (B2_SECONDARY_*) takes over.
 // Optional Tigris fallback, used only when no secondary account is set up:
@@ -378,7 +379,7 @@ async function primaryRefused(response) {
 const skipFallback = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
 const markerKey = key => MARKERS + sha256(key) + '.json';
 
-export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now() } = {}) {
+export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now(), freshMs = 0 } = {}) {
   const flag = String(env.B2_FAILOVER_ENABLED ?? '').trim();
   const secondaryFlag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
   const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
@@ -410,14 +411,19 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (lastSaved.size > 5000) lastSaved.delete(lastSaved.keys().next().value);
   };
 
-  /* The last content this server itself read or saved. Used only when neither account can answer a read,
-     so credits and points keep working through an outage. Held in memory: a restart clears it. */
-  const copies = new Map(); // key -> { body, type }
+  /* The last content this server itself read or saved. Reused for freshMs to skip a trip to storage, and at any
+     age when neither account can answer, so credits and points keep working through an outage. Every save and
+     delete goes through here, so a change replaces the copy at once. Held in memory: a restart clears it. */
+  const copies = new Map(); // key -> { body, type, at }
+  /* Counts changes per name, so a read that overlapped a save cannot put the older content back. */
+  const changes = new Map();
+  const changed = key => { changes.set(key, (changes.get(key) || 0) + 1); const copy = copies.get(key); if (copy) copy.at = -Infinity; };
+  const fromCopy = copy => ({ response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' });
   const COPY_MAX_BYTES = 256 * 1024, COPY_MAX_FILES = 1000;
   const keepCopy = (key, body, type) => {
     copies.delete(key);
     if (skipFallback(key) || Buffer.byteLength(body) > COPY_MAX_BYTES) return;
-    copies.set(key, { body: Buffer.from(body), type: type || 'application/octet-stream' });
+    copies.set(key, { body: Buffer.from(body), type: type || 'application/octet-stream', at: now() });
     if (copies.size > COPY_MAX_FILES) copies.delete(copies.keys().next().value);
   };
 
@@ -489,18 +495,24 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   }
 
   async function get(key) {
+    const recent = copies.get(key);
+    if (recent && now() - recent.at < freshMs) return fromCopy(recent);
+    const seen = changes.get(key);
     let result;
     try { result = await readStored(key); }
     catch (error) {
       const copy = copies.get(key);
       if (!copy) throw error;
-      return { response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' };
+      return fromCopy(copy);
     }
     const { response } = result;
     const copy = !response.ok && !switchedOff && copies.get(key); // without a fallback the refusal arrives as a response
-    if (copy && await primaryRefused(response)) return { response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' };
+    if (copy && await primaryRefused(response)) return fromCopy(copy);
     if (response.status === 404) copies.delete(key);
-    else if (response.ok && !skipFallback(key)) keepCopy(key, Buffer.from(await response.clone().arrayBuffer()), response.headers.get('content-type'));
+    else if (response.ok && !skipFallback(key)) {
+      const body = Buffer.from(await response.clone().arrayBuffer());
+      if (changes.get(key) === seen) keepCopy(key, body, response.headers.get('content-type'));
+    }
     return result;
   }
 
@@ -542,11 +554,13 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       return { response: new Response(null, { status: 200 }), stored: 'unchanged' };
     }
     lastSaved.delete(key); // until this save succeeds, what is stored is not known
+    changed(key);
     const first = await tryPrimary('PUT', key, body, contentType);
     if (first.response) {
       if (!first.response.ok) return { response: first.response };
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
       if (!skipFallback(key)) remember(key, hash);
+      changed(key);
       keepCopy(key, body, contentType);
       return { response: first.response, stored: 'primary' };
     }
@@ -560,11 +574,18 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     counters.writesOnlyOnSecondary += 1;
     recordSave(saveEntry(key, 'put', true, 'fallback-only', Date.now() - started));
     await saveMarker(key, 'put');
+    changed(key);
     keepCopy(key, body, contentType);
     return { response: r, stored: 'secondary' };
   }
 
   async function del(key) {
+    changed(key);
+    try { return await erase(key); }
+    finally { changed(key); copies.delete(key); }
+  }
+
+  async function erase(key) {
     await loadMarkers();
     lastSaved.delete(key);
     copies.delete(key);
@@ -714,6 +735,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   async function purge(key) {
     if (!enabled || skipFallback(key)) return;
     lastSaved.delete(key);
+    changed(key);
     copies.delete(key);
     const r = await secondary.raw('DELETE', key);
     if (!r.ok && r.status !== 404) throw new Error('fallback DELETE ' + r.status);
@@ -721,7 +743,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (pending.has(key)) await clearMarker(key);
   }
 
-  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { lastSaved.delete(key); copies.delete(key); }, isEnabled: () => enabled };
+  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
 }
 
 /** Which account takes over when the primary refuses. The secondary Backblaze account comes first;
@@ -738,7 +760,8 @@ const getFailover = () => {
   if (!failover) {
     const secondary = chooseFallback(process.env, primaryConfig);
     secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
-    failover = createFailover({ primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
+    const seconds = Number.parseInt(process.env.B2_READ_CACHE_SECONDS ?? '30', 10);
+    failover = createFailover({ freshMs: seconds > 0 ? seconds * 1000 : 0, primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
   }
   return failover;
 };
@@ -869,8 +892,9 @@ export async function listObjectVersions(prefix = '', keyMarker = '', versionIdM
 
 /** Permanently remove one exact object version or delete marker. */
 export async function deleteObjectVersion(key, versionId) {
-  getFailover().forget(key);
   if (!key || !versionId) throw new Error('A key and version ID are required for version deletion.');
+  getFailover().forget(key);
   const response = await request('DELETE', key, null, new URLSearchParams({ versionId }));
+  getFailover().forget(key);
   if (!response.ok && response.status !== 404) throw new Error('B2 DELETE VERSION ' + response.status);
 }

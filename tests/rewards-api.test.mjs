@@ -55,7 +55,7 @@ async function start(extra = {}) {
     cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: ['ignore', process.env.CREDIT_TEST_DEBUG ? 'inherit' : 'ignore', 'pipe'],
     env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'credit-test-secret', ADMIN_EMAILS: 'boss@example.test',
       NVIDIA_API_KEY: 'nvapi-test', NVIDIA_API_URL: 'http://127.0.0.1:' + nv.port, B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.port, B2_REGION: 'us-test-1',
-      B2_FAILOVER_ENABLED: 'false', B2_SECONDARY_ENABLED: 'false', GROQ_API_KEY: '', BRAVE_SEARCH_API_KEY: '', CREDITS_DEFAULT_ALLOWANCE: '6', ...extra }
+      B2_FAILOVER_ENABLED: 'false', B2_SECONDARY_ENABLED: 'false', B2_READ_CACHE_SECONDS: '0', /* these tests edit the bucket behind the server */ GROQ_API_KEY: '', BRAVE_SEARCH_API_KEY: '', CREDITS_DEFAULT_ALLOWANCE: '6', ...extra }
   });
   child.stderr.on('data', d => { if (process.env.CREDIT_TEST_DEBUG) process.stderr.write(d); });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }

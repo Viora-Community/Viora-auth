@@ -31,7 +31,7 @@ export async function startServer({ fake, site = 'http://localhost:5555', env = 
   const child = spawn(process.execPath, [...imports, 'server.js'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: { ...process.env, PORT: String(port), SITE_URL: site, GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'passkey-test-secret',
-      B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.address().port, B2_REGION: 'us-test-1', ...env },
+      B2_READ_CACHE_SECONDS: '0', B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.address().port, B2_REGION: 'us-test-1', ...env },
     stdio: 'ignore'
   });
   const stop = () => { child.kill(); b2.close(); };

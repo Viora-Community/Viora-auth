@@ -43,3 +43,31 @@ test('rewards stop saving once today has nothing left to count', async () => {
   for (let i = 0; i < 20; i++) await rewards.recordActivity('a@x.com', { event: 'chat' });
   assert.equal(writes, before);
 });
+
+test('a recent file is reused, and a save or delete replaces it at once', async () => {
+  let clock = 0, reads = 0, gate = null;
+  const stored = new Map([['users/a.json', 'v1']]);
+  const f = createFailover({
+    env: {}, freshMs: 30000, now: () => clock,
+    secondary: { missing: ['X'], raw: async () => new Response(null, { status: 404 }) },
+    primarySend: async (method, key, body) => {
+      if (method === 'PUT') { stored.set(key, String(body)); return new Response(''); }
+      if (method === 'DELETE') { stored.delete(key); return new Response(null, { status: 204 }); }
+      reads += 1;
+      const value = stored.get(key);
+      if (gate) await gate;
+      return value === undefined ? new Response(null, { status: 404 }) : new Response(value);
+    }
+  });
+  const read = async () => (await f.get('users/a.json')).response.text();
+  assert.equal(await read(), 'v1'); assert.equal(await read(), 'v1'); assert.equal(reads, 1);
+  clock += 31000; await read(); assert.equal(reads, 2);
+  await f.put('users/a.json', 'v2', 'text/plain'); assert.equal(await read(), 'v2'); assert.equal(reads, 2);
+  clock += 31000;
+  let release; gate = new Promise(r => { release = r; });
+  const slow = read(); await new Promise(r => setImmediate(r));
+  await f.put('users/a.json', 'v3', 'text/plain'); release(); gate = null; await slow;
+  assert.equal(await read(), 'v3', 'a slow read that overlapped a save must not restore the old content');
+  await f.del('users/a.json');
+  assert.equal((await f.get('users/a.json')).response.status, 404);
+});

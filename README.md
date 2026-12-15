@@ -230,6 +230,8 @@ Things to know:
 
 ## Automatic storage failover
 
+A file that was just read or saved is reused from memory for `B2_READ_CACHE_SECONDS` (default 30, `0` turns it off).
+
 If neither account can answer a read, the server uses its own latest copy of the file, held in memory (lost on restart). A file that is missing on the fallback is reported missing only after a listing of the primary (Class C) confirms it does not exist; otherwise the request fails, so a blank record can never replace a real one.
 
 When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACKUP_*`) and uses a different key and bucket, failover is on:
