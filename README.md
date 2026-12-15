@@ -237,6 +237,11 @@ If neither account can answer a read, the server uses its own latest copy of the
 When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACKUP_*`) and uses a different key and bucket, failover is on:
 
 - The primary stays the default. Normal saves go only to the primary; the secondary is a standby, not a live mirror.
+- Before the primary's daily Class B (download) cap is reached, reads are spared. The server counts its own reads
+  (Backblaze cannot report them) and at 90% of `B2_CLASS_B_DAILY_CAP` (default 2500; change the share with
+  `B2_CLASS_B_SWITCH_PERCENT`) it uses its in-memory copy at any age, backs up each file it saves or reads to the
+  secondary, and reads those files there. Files not touched since then are still read from the primary. The list
+  of backed-up files is held in memory, so a restart forgets it. Set the cap to 0 to turn this off.
 - If the primary answers 401/403 (including a reached download or transaction cap), 408, 429 or 5xx, or cannot be reached, writes use the secondary for 60 seconds, then the primary is tried again. During that time only files written during the outage are readable from the secondary.
 - Saves made only on the secondary are remembered (marker objects under `_viora-failover/pending/` in the secondary bucket) and copied back to the primary every 5 minutes, verified by SHA-256.
 - A save fails with an error if neither account stored it.
