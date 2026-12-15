@@ -28,7 +28,7 @@ async function bucket() {
   return { objects, state, server, endpoint: 'http://127.0.0.1:' + server.address().port };
 }
 
-test('sign-up and log-in keep working when the primary bucket is capped or down', { timeout: 60000 }, async t => {
+test('new sign-ups and log-ins work during a cap, while stale standby copies are not served', { timeout: 60000 }, async t => {
   const primary = await bucket(), secondary = await bucket();
   const port = await new Promise(r => { const p = http.createServer(); p.listen(0, '127.0.0.1', () => { const n = p.address().port; p.close(() => r(n)); }); });
   const base = 'http://127.0.0.1:' + port;
@@ -44,24 +44,27 @@ test('sign-up and log-in keep working when the primary bucket is capped or down'
   const pw = 'a long enough password 1';
   const userKeys = b => [...b.objects.keys()].filter(k => k.startsWith('users/'));
 
-  // 1. Normal sign-up: saved on the primary and copied to the secondary.
+  // 1. Normal sign-up: saved only on the primary. The secondary is not a live mirror.
   const up = await call('/api/auth/signup', { email: 'before@example.test', password: pw, name: 'Before', terms: true });
   assert.ok(up.status < 300, JSON.stringify(up.data));
   assert.ok(userKeys(primary).length >= 1, 'user saved on primary');
-  assert.deepEqual(userKeys(secondary).sort(), userKeys(primary).sort(), 'same user files mirrored to secondary');
+  assert.deepEqual(userKeys(secondary), [], 'normal saves do not reach the secondary');
 
-  // 2. Primary hits its download cap: log-in still works from the secondary.
+  // Simulate the one-off Admin → Storage → Copy existing data step before an outage.
+  for (const [key, value] of primary.objects) secondary.objects.set(key, value);
+
+  // 2. Primary hits its cap: the older standby copy is stale, so it is not served.
   primary.state.down = 403;
   const login = await call('/api/auth/login', { email: 'before@example.test', password: pw });
-  assert.equal(login.status, 200, JSON.stringify(login.data));
-  assert.ok(login.data.token || login.data.user, 'got a session');
-  const wrong = await call('/api/auth/login', { email: 'before@example.test', password: 'wrong password here' });
-  assert.notEqual(wrong.status, 200, 'wrong passwords are still rejected during failover');
+  assert.notEqual(login.status, 200, 'a stale standby account must not open a session');
+  assert.ok(!login.data.token, 'no session token from stale data');
 
-  // 3. Sign-up during the outage lands on the secondary, and that user can log in.
+  // 3. A new sign-up during the outage lands on the secondary, and that user can log in.
   const during = await call('/api/auth/signup', { email: 'during@example.test', password: pw, name: 'During', terms: true });
   assert.ok(during.status < 300, JSON.stringify(during.data));
   const login2 = await call('/api/auth/login', { email: 'during@example.test', password: pw });
   assert.equal(login2.status, 200, JSON.stringify(login2.data));
+  const wrong = await call('/api/auth/login', { email: 'during@example.test', password: 'wrong password here' });
+  assert.notEqual(wrong.status, 200, 'wrong passwords are still rejected during failover');
   assert.ok([...secondary.objects.keys()].some(k => k.startsWith('_viora-failover/pending/')), 'remembered for copy-back');
 });

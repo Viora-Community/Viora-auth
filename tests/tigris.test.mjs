@@ -37,20 +37,23 @@ function setup() {
 }
 const settled = async f => { while (f.status().existingDataCopy.running) await new Promise(r => setTimeout(r, 5)); };
 
-test('before the copy, an outage is an error and not a missing file', async () => {
-  const { f, state } = setup();
-  state.primary = 403;
-  await assert.rejects(f.get('users/a.json'), /have not been copied/);
-});
-
-test('after the copy, Tigris answers when Backblaze does not', async () => {
+test('a copied standby file is not served after the primary goes down', async () => {
   const { f, store, state } = setup();
   await f.seedSecondary(); await settled(f);
+  assert.ok(store.has('users/a.json'), 'the copy is stored on Tigris');
   state.primary = 503;
-  assert.equal(await (await f.get('users/a.json')).response.text(), '{"n":1}');
-  assert.equal((await f.get('users/new.json')).response.status, 404);
+  await assert.rejects(f.get('users/a.json'), /not written during the outage/);
   await f.purge('users/a.json');
   assert.equal(store.has('users/a.json'), false);
+});
+
+test('a save made during an outage is read from Tigris', async () => {
+  const { f, store, state } = setup();
+  state.primary = 403;
+  const saved = await f.put('users/new.json', '{"n":2}');
+  assert.equal(saved.stored, 'secondary');
+  assert.equal(await (await f.get('users/new.json')).response.text(), '{"n":2}');
+  assert.ok(store.has('users/new.json'));
 });
 
 test('the admin view lists Tigris files without exposing the keys', async t => {

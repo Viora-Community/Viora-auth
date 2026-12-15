@@ -354,18 +354,20 @@ export async function tigrisInventory({ prefix = '', cursor = '' } = {}, client 
 
 /* ───────────── Automatic failover to the secondary account ─────────────
    - Primary stays the default for every read and write.
-   - Every write is also copied to the secondary bucket under the same name (a live mirror).
-   - If the primary is down, capped, or refusing requests, reads and writes go to the secondary.
+   - Normal saves go only to the primary. They are not copied to the secondary while it works.
+   - If the primary is down, capped, or refusing requests, writes go to the secondary.
    - A write that landed only on the secondary is remembered (in memory and as a small marker
      object in the secondary bucket) and copied back to the primary once it recovers.
+   - During an outage, only those writes made during the outage are readable from the secondary.
+     Older standby copies are not served because they may be stale or deleted.
    - A write is reported successful only if at least one account stored it. If both fail, it throws.
-   Keys under backups/ and _viora-storage-test/ are never mirrored. Turn it off with B2_FAILOVER_ENABLED=false. */
+   Keys under backups/ and _viora-storage-test/ never use the secondary. Turn it off with B2_FAILOVER_ENABLED=false.
+   Existing files need one copy to the secondary (Admin → Copy existing data) before an outage. */
 const MARKERS = '_viora-failover/pending/';
-const SEEDED = '_viora-failover/seeded.json'; // written once every existing file has been copied
 const PRIMARY_DOWN_MS = 60000;
 const SAME_SAVE_MS = 10 * 60000; // short, so a change made outside this server is not hidden for long
 const failoverStatus = status => status === 401 || status === 403 || RETRY_STATUS.has(status);
-const skipMirror = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
+const skipFallback = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
 const markerKey = key => MARKERS + sha256(key) + '.json';
 
 export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now() } = {}) {
@@ -377,8 +379,8 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
-  const mirrorRetry = new Map();  // key -> 'put' | 'delete' : secondary missed a write the primary has
-  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, mirrorFailures: 0, resynced: 0, unchangedSkipped: 0 };
+  const deleteRetry = new Set();  // keys deleted on the primary whose older standby copy still needs deleting
+  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0 };
   let markersLoaded = false;
   /* Recent saves that reached the fallback, newest first. Kept in memory only, so a restart clears it.
      The /admin Tigris card shows this log so an operator can see whether Tigris is really saving. */
@@ -453,51 +455,42 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     } catch (error) { markersLoaded = false; log.error('[b2-failover] could not read resync markers: ' + (error?.message || 'error')); }
   }
 
-  async function mirror(method, key, body, contentType) {
-    if (!enabled || skipMirror(key)) return;
-    const started = Date.now(), op = method === 'DELETE' ? 'delete' : 'put', where = mirrorRetry.has(key) ? 'retry' : 'mirror';
+  /** Remove an older standby copy after the primary object is deleted. Best effort; resync retries failures. */
+  async function clearStandby(key) {
+    if (!enabled || skipFallback(key)) return;
     try {
-      const r = await secondary.raw(method, key, body, null, contentType);
-      if (!r.ok && !(method === 'DELETE' && r.status === 404)) throw new Error('HTTP ' + r.status);
-      mirrorRetry.delete(key);
-      recordSave(saveEntry(key, op, true, where, Date.now() - started));
+      const r = await secondary.raw('DELETE', key);
+      if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
+      deleteRetry.delete(key);
     } catch (error) {
-      counters.mirrorFailures += 1;
-      mirrorRetry.set(key, op);
-      recordSave(saveEntry(key, op, false, where, Date.now() - started, error?.message || 'error'));
-      log.error('[b2-failover] secondary copy failed (' + (error?.message || 'error') + '); will retry');
+      deleteRetry.add(key);
+      log.error('[b2-failover] standby delete failed (' + (error?.message || 'error') + '); will retry');
     }
-  }
-
-  /* A new fallback bucket is empty. Until the existing files are copied, "not there" must not be read as
-     "does not exist", or an outage would look like missing accounts and fresh credit balances. */
-  let seeded = false;
-  async function isSeeded() {
-    if (!seeded) seeded = (await secondary.raw('HEAD', SEEDED)).ok;
-    return seeded;
   }
 
   async function get(key) {
     await loadMarkers();
     // The newest version is only on the secondary: read it there first.
     if (enabled && pending.has(key)) {
-      if (pending.get(key).op === 'delete') return { status: 404 };
+      if (pending.get(key).op === 'delete') return { response: new Response(null, { status: 404 }), from: 'secondary' };
       const r = await secondary.raw('GET', key);
       if (r.ok || r.status === 404) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
     }
     const first = await tryPrimary('GET', key);
     if (first.response) return { response: first.response, from: 'primary' };
-    if (skipMirror(key)) throw new Error('B2 GET 503');
+    if (skipFallback(key)) throw new Error('B2 GET 503');
     const r = await secondary.raw('GET', key);
-    if (r.status === 404 && secondary.requireSeed && !(await isSeeded())) throw new Error('B2 GET 503 (existing files have not been copied to the fallback yet)');
-    counters.servedBySecondary += 1;
-    return { response: r, from: 'secondary' };
+    if (r.status === 404) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
+    /* An old standby copy may be stale or deleted on the primary. Only a file written during
+       this outage (with a pending marker) is safe to serve from the secondary. */
+    await r.arrayBuffer().catch(() => {});
+    throw new Error('B2 GET 503 (the primary is unavailable; this file was not written during the outage)');
   }
 
   async function put(key, body, contentType) {
     await loadMarkers();
     const hash = sha256(body), last = lastSaved.get(key);
-    if (last && last.hash === hash && now() - last.at < SAME_SAVE_MS && !pending.has(key) && !mirrorRetry.has(key)) {
+    if (last && last.hash === hash && now() - last.at < SAME_SAVE_MS && !pending.has(key)) {
       counters.unchangedSkipped += 1;
       return { response: new Response(null, { status: 200 }), stored: 'unchanged' };
     }
@@ -505,12 +498,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     const first = await tryPrimary('PUT', key, body, contentType);
     if (first.response) {
       if (!first.response.ok) return { response: first.response };
-      await mirror('PUT', key, body, contentType);
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
-      if (!skipMirror(key)) remember(key, hash);
-      return { response: first.response, stored: enabled && !skipMirror(key) && !mirrorRetry.has(key) ? 'both' : 'primary' };
+      if (!skipFallback(key)) remember(key, hash);
+      return { response: first.response, stored: 'primary' };
     }
-    if (skipMirror(key)) throw new Error('B2 PUT 503');
+    if (skipFallback(key)) throw new Error('B2 PUT 503');
     const started = Date.now();
     const r = await secondary.raw('PUT', key, body, null, contentType);
     if (!r.ok) {
@@ -529,11 +521,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     const first = await tryPrimary('DELETE', key);
     if (first.response) {
       if (!first.response.ok && first.response.status !== 404) return { response: first.response };
-      await mirror('DELETE', key);
       if (pending.has(key)) await clearMarker(key);
+      await clearStandby(key); // a deleted primary object must not remain readable in the standby
       return { response: first.response };
     }
-    if (skipMirror(key)) throw new Error('B2 DELETE 503');
+    if (skipFallback(key)) throw new Error('B2 DELETE 503');
     const started = Date.now();
     const r = await secondary.raw('DELETE', key);
     if (!r.ok && r.status !== 404) {
@@ -545,11 +537,13 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     return { response: r };
   }
 
-  /** Copy writes made during an outage back to the primary, and retry missed mirror copies. Verifies by SHA-256. */
+  /** Copy writes made during an outage back to the primary. Verifies by SHA-256. */
   async function resync() {
-    if (!enabled || primaryDown()) return { skipped: true };
+    if (!enabled) return { skipped: true };
     await loadMarkers();
-    const result = { copiedToPrimary: 0, mirrored: 0, failed: 0 };
+    for (const key of [...deleteRetry]) await clearStandby(key);
+    if (primaryDown()) return { skipped: true };
+    const result = { copiedToPrimary: 0, failed: 0 };
     for (const [key, item] of [...pending]) {
       try {
         if (item.op === 'delete') {
@@ -575,23 +569,12 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
         if (/HTTP (401|403|5\d\d)|network|fetch failed/i.test(error?.message || '')) { markPrimaryDown('resync failed'); break; }
       }
     }
-    for (const [key, op] of [...mirrorRetry]) {
-      try {
-        if (op === 'delete') { await mirror('DELETE', key); }
-        else {
-          const src = await primarySend('GET', key);
-          if (src.status === 404) { mirrorRetry.delete(key); continue; }
-          if (!src.ok) throw new Error('primary HTTP ' + src.status);
-          await mirror('PUT', key, Buffer.from(await src.arrayBuffer()), src.headers.get('content-type') || 'application/octet-stream');
-        }
-        if (!mirrorRetry.has(key)) result.mirrored += 1; else result.failed += 1;
-      } catch { result.failed += 1; }
-    }
     return result;
   }
 
-  /** Admin-approved one-off copy of existing data to the secondary. Copies only objects the secondary does not
-      have yet, verifies each by SHA-256, never overwrites and never deletes. Runs in the background. */
+  /** Admin-approved one-off backup copy of existing data to the secondary. Copies only objects the secondary
+      does not have yet, verifies each by SHA-256, never overwrites and never deletes. Runs in the background.
+      It is not a live read replica: automatic failover only serves writes made during the outage. */
   const seed = { running: false, startedAt: null, finishedAt: null, scanned: 0, copied: 0, alreadyThere: 0, failed: 0, lastError: '' };
   async function seedSecondary() {
     if (!enabled) throw Object.assign(new Error('Failover is not enabled'), { status: 409 });
@@ -604,7 +587,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
         do {
           const page = await primaryList('', token);
           for (const key of page.keys) {
-            if (skipMirror(key)) continue;
+            if (skipFallback(key)) continue;
             seed.scanned += 1;
             const started = Date.now();
             try {
@@ -628,11 +611,6 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
           }
           token = page.truncated ? page.nextToken : '';
         } while (token);
-        if (!seed.failed) {
-          const done = await secondary.raw('PUT', SEEDED, JSON.stringify({ at: new Date(now()).toISOString() }), null, 'application/json');
-          if (!done.ok) throw new Error('secondary HTTP ' + done.status);
-          seeded = true;
-        }
       } catch (error) { seed.lastError = 'listing failed: ' + (error?.message || 'error'); }
       finally { seed.running = false; seed.finishedAt = new Date(now()).toISOString(); log.log('[b2-failover] existing-data copy finished: ' + seed.copied + ' copied, ' + seed.alreadyThere + ' already there, ' + seed.failed + ' failed'); }
     })();
@@ -658,7 +636,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       primaryDownUntil: primaryDown() ? new Date(primaryDownUntil).toISOString() : null,
       lastPrimaryError, lastFailoverAt,
       waitingToCopyBackToPrimary: pending.size,
-      waitingToCopyToSecondary: mirrorRetry.size,
+      waitingToDeleteFromStandby: deleteRetry.size,
       counters: { ...counters },
       saves: {
         provider, enabled, reason,
@@ -673,11 +651,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   /** Removes the fallback's copy of a file that is being erased for good (account deletion). */
   async function purge(key) {
-    if (!enabled || skipMirror(key)) return;
+    if (!enabled || skipFallback(key)) return;
     lastSaved.delete(key);
     const r = await secondary.raw('DELETE', key);
     if (!r.ok && r.status !== 404) throw new Error('fallback DELETE ' + r.status);
-    mirrorRetry.delete(key);
+    deleteRetry.delete(key);
     if (pending.has(key)) await clearMarker(key);
   }
 
@@ -708,7 +686,7 @@ export async function getJson(key) {
   return JSON.parse(await r.text());
 }
 
-/** Create or replace a JSON object on the primary and its mirror (or the secondary alone during an outage). */
+/** Create or replace a JSON object on the primary, or on the secondary alone during an outage. */
 export async function putJson(key, obj) {
   if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
   const { response: r } = await getFailover().put(key, JSON.stringify(obj), 'application/json');

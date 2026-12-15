@@ -33,28 +33,55 @@ function setup(env = {}) {
   return { p, s, fo: make(), make, tick: ms => { clock += ms; } };
 }
 const text = async r => Buffer.from(await r.arrayBuffer()).toString();
+const copyToSecondary = (p, s, key) => s.objects.set(key, p.objects.get(key));
 
-test('normal writes go to the primary and are mirrored to the secondary', async () => {
+test('normal writes go only to the primary', async () => {
   const { p, s, fo } = setup();
   const res = await fo.put('users/a.json', '{"v":1}', 'application/json');
-  assert.equal(res.stored, 'both');
+  assert.equal(res.stored, 'primary');
   assert.ok(p.objects.has('users/a.json'));
-  assert.ok(s.objects.has('users/a.json'));
+  assert.ok(!s.objects.has('users/a.json'), 'the secondary is not used while the primary works');
+  assert.equal(fo.status().saves.recent.length, 0, 'normal saves do not appear in the fallback log');
   const { response, from } = await fo.get('users/a.json');
   assert.equal(from, 'primary');
   assert.equal(await text(response), '{"v":1}');
 });
 
-test('when the primary hits a cap (403) or is down, reads come from the secondary', async () => {
+test('older standby copies are not served when the primary is capped or down', async () => {
   for (const failure of [403, 503, -1]) {
-    const { p, fo } = setup();
+    const { p, s, fo } = setup();
     await fo.put('users/a.json', '{"v":1}', 'application/json');
+    copyToSecondary(p, s, 'users/a.json'); // the one-off existing-data copy
+    await fo.put('users/a.json', '{"v":2}', 'application/json'); // newer primary value
     p.fail(failure);
-    const { response, from } = await fo.get('users/a.json');
-    assert.equal(from, 'secondary', 'failure ' + failure);
-    assert.equal(await text(response), '{"v":1}');
+    await assert.rejects(() => fo.get('users/a.json'), /not written during the outage/, 'failure ' + failure);
     assert.equal(fo.status().activeForReads, 'secondary');
   }
+});
+
+test('a deleted primary object cannot come back from the standby', async () => {
+  const { p, s, fo } = setup();
+  await fo.put('users/a.json', '{"v":1}', 'application/json');
+  copyToSecondary(p, s, 'users/a.json');
+  await fo.del('users/a.json');
+  assert.ok(!s.objects.has('users/a.json'), 'the primary delete also removes the older standby copy');
+  p.fail(403);
+  const gone = await fo.get('users/a.json');
+  assert.equal(gone.response.status, 404, 'the deleted object is not served from the standby');
+});
+
+test('a failed standby delete is retried by resync', async () => {
+  const { p, s, fo } = setup();
+  await fo.put('users/a.json', '{"v":1}', 'application/json');
+  copyToSecondary(p, s, 'users/a.json');
+  s.fail(500);
+  await fo.del('users/a.json');
+  assert.equal(fo.status().waitingToDeleteFromStandby, 1);
+  s.fail(0);
+  await fo.resync();
+  assert.equal(fo.status().waitingToDeleteFromStandby, 0);
+  assert.ok(!s.objects.has('users/a.json'));
+  assert.ok(!p.objects.has('users/a.json'));
 });
 
 test('signup during an outage is saved on the secondary, read back from it, then copied to the primary', async () => {
@@ -77,8 +104,9 @@ test('signup during an outage is saved on the secondary, read back from it, then
 });
 
 test('an update made during an outage is not hidden by the stale primary copy', async () => {
-  const { p, fo, tick } = setup();
+  const { p, s, fo, tick } = setup();
   await fo.put('users/a.json', '{"v":1}', 'application/json');
+  copyToSecondary(p, s, 'users/a.json');
   p.fail(503);
   await fo.put('users/a.json', '{"v":2}', 'application/json');
   p.fail(0); tick(61_000);
@@ -95,52 +123,36 @@ test('a restarted server remembers writes that still need copying back', async (
   assert.equal((await fresh.resync()).copiedToPrimary, 1);
 });
 
-test('the save log shows whether each copy reached the fallback, and why it failed', async () => {
-  const { s, fo } = setup();
+test('the fallback save log shows only saves that used the fallback', async () => {
+  const { p, s, fo } = setup();
   await fo.put('users/a.json', '{"v":1}', 'application/json');
+  assert.equal(fo.status().saves.recent.length, 0, 'a primary save is not a fallback save');
+
+  p.fail(403);
+  await fo.put('users/b.json', '{"v":2}', 'application/json');
   let saves = fo.status().saves;
   assert.equal(saves.provider, 'Tigris');
-  assert.equal(saves.recent[0].key, 'users/a.json');
+  assert.equal(saves.recent[0].key, 'users/b.json');
   assert.equal(saves.recent[0].op, 'put');
   assert.equal(saves.recent[0].ok, true);
-  assert.equal(saves.recent[0].where, 'mirror');
+  assert.equal(saves.recent[0].where, 'fallback-only');
   assert.equal(saves.lastSave.ok, true);
 
   s.fail(500);
-  await fo.put('users/b.json', '{"v":2}', 'application/json');
+  await assert.rejects(() => fo.put('users/c.json', '{"v":3}', 'application/json'), /both failed/);
   saves = fo.status().saves;
-  assert.equal(saves.recent[0].key, 'users/b.json');
+  assert.equal(saves.recent[0].key, 'users/c.json');
   assert.equal(saves.recent[0].ok, false);
   assert.match(saves.recent[0].error, /HTTP 500/);
   assert.ok(saves.recent.length <= 20, 'the log is bounded');
 });
 
-test('a save made during a Backblaze outage is logged as a fallback-only save', async () => {
+test('the fallback log is bounded and marks a switched-off failover', async () => {
   const { p, fo } = setup();
-  p.fail(503);
-  await fo.put('users/new.json', '{"n":1}', 'application/json');
-  const entry = fo.status().saves.recent[0];
-  assert.equal(entry.key, 'users/new.json');
-  assert.equal(entry.ok, true);
-  assert.equal(entry.where, 'fallback-only');
-});
-
-test('the log is bounded, marks a switched-off failover, and shows a retry', async () => {
-  const { s, fo } = setup();
+  p.fail(403);
   for (let i = 0; i < 25; i++) await fo.put('users/' + i + '.json', '{"i":' + i + '}', 'application/json');
   assert.equal(fo.status().saves.provider, 'Tigris');
   assert.equal(fo.status().saves.recent.length, 20, 'only the newest 20 are kept');
-
-  s.fail(500);
-  await fo.put('users/retry.json', '{"r":1}', 'application/json');
-  assert.equal(fo.status().saves.recent[0].where, 'mirror');
-  assert.equal(fo.status().saves.recent[0].ok, false);
-  s.fail(0);
-  await fo.resync();
-  const retry = fo.status().saves.recent[0];
-  assert.equal(retry.key, 'users/retry.json');
-  assert.equal(retry.where, 'retry');
-  assert.equal(retry.ok, true);
 
   const off = setup({ B2_FAILOVER_ENABLED: 'false' });
   await off.fo.put('users/off.json', '{}');
@@ -156,22 +168,13 @@ test('a write fails loudly when both accounts fail; nothing is reported as saved
   await assert.rejects(() => fo.put('users/a.json', '{}', 'application/json'), /both failed/);
 });
 
-test('a failed mirror copy is retried and does not break the primary write', async () => {
-  const { s, fo } = setup();
-  s.fail(503);
-  const res = await fo.put('users/a.json', '{"v":1}', 'application/json');
-  assert.equal(res.stored, 'primary');
-  assert.equal(fo.status().waitingToCopyToSecondary, 1);
-  s.fail(0);
-  assert.equal((await fo.resync()).mirrored, 1);
-  assert.ok(s.objects.has('users/a.json'));
-});
-
-test('backups and test files are never mirrored, and failover can be switched off', async () => {
-  const { s, fo } = setup();
+test('backups and test files never use the fallback, and failover can be switched off', async () => {
+  const { p, s, fo } = setup();
   await fo.put('backups/v1/data/x', 'b');
   await fo.put('_viora-storage-test/1-a.txt', 't');
   assert.equal(s.objects.size, 0);
+  p.fail(503);
+  await assert.rejects(() => fo.put('backups/v1/data/y', 'b'), /B2 PUT 503/);
   const off = setup({ B2_FAILOVER_ENABLED: 'false' });
   assert.equal(off.fo.isEnabled(), false);
   await off.fo.put('users/a.json', '{}');

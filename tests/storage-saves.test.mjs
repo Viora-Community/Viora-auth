@@ -10,10 +10,11 @@ function setup() {
 }
 const puts = calls => calls.filter(c => c.endsWith('PUT')).length;
 
-test('saving the same content again is skipped, on both accounts', async () => {
+test('saving the same content again is skipped on the primary', async () => {
   const { f, calls } = setup();
   await f.put('a.json', '{"n":1}'); await f.put('a.json', '{"n":1}');
-  assert.equal(puts(calls), 2);
+  assert.equal(puts(calls), 1);
+  assert.equal(calls.filter(c => c === 'secondary PUT').length, 0, 'the secondary is not used while the primary works');
   assert.equal(f.status().counters.unchangedSkipped, 1);
 });
 
@@ -22,7 +23,8 @@ test('changed content, a delete, or ten minutes later saves again', async () => 
   await f.put('a.json', '1'); await f.put('a.json', '2');
   await f.del('a.json'); await f.put('a.json', '2');
   wait(10 * 60e3); await f.put('a.json', '2');
-  assert.equal(puts(calls), 8);
+  assert.equal(puts(calls), 4);
+  assert.equal(calls.filter(c => c === 'secondary PUT').length, 0);
 });
 
 test('a save that only reached the secondary is never treated as done', async () => {
