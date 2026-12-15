@@ -60,6 +60,11 @@ async function follow(ctx, id) {
     const batch = Array.isArray(snap.results) ? snap.results : [];
     for (const item of batch) if (item?.status === 'found' && item.url) found.push({ site: clip(item.site, 80), url: clip(item.url, 300) });
     since = Number.isInteger(snap.next) ? snap.next : since + batch.length;
+    ctx.progress?.({
+      username: clip(snap.username, 40), state: clip(snap.state, 20), search_id: clip(snap.id, 64),
+      checked: Number.isInteger(snap.completed) ? snap.completed : 0, total: Number.isInteger(snap.total) ? snap.total : 0,
+      found_count: found.length, found: found.slice(0, MAX_FOUND)
+    });
     if (snap.state !== 'running' || Date.now() >= deadline) break;
     await sleep(pollMs);
   }
@@ -112,7 +117,7 @@ export default {
   prepareInput: input => ({ ...input, ...(typeof input?.username === 'string' ? { username: input.username.trim().replace(/^@+/, '') } : {}), ...(typeof input?.search_id === 'string' ? { search_id: input.search_id.trim() } : {}) }),
   actions: [
     {
-      id: 'search_username', title: 'Search a username', risk: 'read',
+      id: 'search_username', title: 'Search a username', risk: 'read', live: true,
       description: 'Look for a username on hundreds of websites. Waits up to about 80 seconds, then returns the profiles found so far (check "complete").',
       input: { type: 'object', additionalProperties: false, required: ['username'], properties: { username: { type: 'string', pattern: USERNAME, maxLength: 39, description: 'The username to look up, without @' } } },
       output: resultOut,
@@ -123,7 +128,7 @@ export default {
       }
     },
     {
-      id: 'get_search_results', title: 'Get username search results', risk: 'read',
+      id: 'get_search_results', title: 'Get username search results', risk: 'read', live: true,
       description: 'Continue a username search that was still running. Waits up to about 80 seconds for more results.',
       input: { type: 'object', additionalProperties: false, required: ['search_id'], properties: { search_id: { type: 'string', pattern: SEARCH_ID, description: 'The search_id returned by search_username' } } },
       output: resultOut,

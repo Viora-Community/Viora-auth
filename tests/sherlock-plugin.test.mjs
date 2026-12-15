@@ -191,7 +191,11 @@ test('the chat agent runs a search through the real service and reports it', asy
   };
   const out = await runPluginAgent({ service: s.service, user: s.user, plugins: available, messages: [{ role: 'user', content: 'Use Sherlock to find alice' }], callModel, emit: e => events.push(e) });
   assert.equal(out.text, 'Found 2 profiles for alice.');
-  assert.equal(events[0].viora_plugin_call.status, 'ok'); assert.equal(events[0].viora_plugin_call.data.found_count, 2);
+  const calls = events.map(e => e.viora_plugin_call);
+  assert.deepEqual(calls[0].progress, { username: 'alice' }, 'shown before the service answers');
+  assert.ok(calls.slice(0, -1).every(c => c.status === 'running'));
+  assert.ok(calls.some(c => c.progress?.total === 5 && c.progress.found_count === 2 && c.progress.found[0].site === 'GitHub'), 'progress carries what was found');
+  assert.equal(calls.at(-1).status, 'ok'); assert.equal(calls.at(-1).data.found_count, 2);
 });
 
 test('the administrator can still switch it off', async t => {

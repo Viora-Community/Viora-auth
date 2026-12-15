@@ -114,8 +114,15 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
         continue;
       }
     }
-    const out = await service.execute({ user, pluginId: entry.mod.id, actionId: action.id, input: call.input, source: 'chat' });
     const base = { plugin: entry.mod.id, pluginName: entry.name, action: action.id, title: action.title, risk: action.risk };
+    /* A live action is shown in the chat while it runs, not only once it has finished. */
+    let onProgress;
+    if (action.live) {
+      const username = typeof call.input.username === 'string' ? call.input.username.trim().replace(/^@+/, '').slice(0, 40) : '';
+      emit({ viora_plugin_call: { ...base, status: 'running', progress: username ? { username } : {} } });
+      onProgress = progress => emit({ viora_plugin_call: { ...base, status: 'running', progress } });
+    }
+    const out = await service.execute({ user, pluginId: entry.mod.id, actionId: action.id, input: call.input, source: 'chat', onProgress });
     if (out.needsConfirmation) {
       failures.delete(`${entry.mod.id}.${action.id}`);
       emit({ viora_plugin_call: { ...base, status: 'needs_confirmation', confirmation: out.needsConfirmation } });
