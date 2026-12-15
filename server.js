@@ -395,8 +395,13 @@ const community = createCommunityService({
   verifyMedia: verifyCommunityMedia,
   apiBase: BASE,
   siteUrl: SITE,
+  /* Text messages live in the auth server's own SQLite database, never in B2. Point COMMUNITY_DB_PATH at a
+     persistent disk in production and set COMMUNITY_MESSAGE_KEY to encrypt message bodies at rest. */
+  messageDbPath: process.env.COMMUNITY_DB_PATH || 'data/community.sqlite',
+  messageSecret: process.env.COMMUNITY_MESSAGE_KEY || TOKEN_SECRET,
   audit: (actor, action, target, outcome, details) => writeAdminAudit(actor, action, target, outcome, details, 'community')
 });
+if (!process.env.COMMUNITY_DB_PATH) console.warn('[community] COMMUNITY_DB_PATH is not set; messages use data/community.sqlite. Set it to a persistent disk path in production so messages survive restarts.');
 const plannerPending = new Map();
 const plannerWriteQueues = new Map();
 const PLANNER_LIMITS = { projects: 100, tasks: 2500, title: 180, text: 8000, comment: 2000 };
@@ -3107,6 +3112,7 @@ http.createServer(async (req, res) => {
         await putJson(tombstoneKey, { deletedAt: new Date().toISOString(), deletionComplete: false, accountId: session.accountId || currentRecord?.accountId || null, version: 2 });
         accountAuthCache.set(email, { allowed: false, until: Date.now() + 60 * 60e3 });
         const deletedVersions = await deleteAccountStorageVersions(email, digest);
+        try { community.purgeUser?.(email); } catch (error) { console.error('Community message purge failed:', error?.message || error); throw error; }
         /* Viora's Linux home for this account goes with it. A failure here must not block deletion; the admin can reset it by hand. */
         if (linuxEngine.configured) { await linuxEngine.resetWorkspace(digest).catch(error => console.warn('Linux workspace deletion failed:', error?.message || error)); await deleteObject(`linux-usage/${digest}.json`).catch(() => {}); }
         await putJson(tombstoneKey, { deletedAt: new Date().toISOString(), deletionComplete: true, accountId: session.accountId || currentRecord?.accountId || null, deletedVersions, version: 2 });

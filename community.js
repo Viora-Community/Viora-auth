@@ -1,9 +1,10 @@
 /* Viora Community — communities, channels, direct messages, friends, notifications and Viora AI.
-   Storage reuses the site's existing private Backblaze B2 JSON objects (the same store as the rest of Viora),
-   so every message, community and conversation survives refreshes, restarts and devices.
-   Real-time delivery uses Server-Sent Events with short-lived stream tickets. */
+   Text messages live in the Viora Auth SQLite store (community-messages.js), never in Backblaze B2.
+   B2 keeps community metadata, profiles, files and the legacy invite inbox. Real-time delivery uses
+   Server-Sent Events with short-lived stream tickets; devices also sync by cursor after a reconnect. */
 
 import crypto from 'node:crypto';
+import { createMessageStore } from './community-messages.js';
 
 const API = '/api/community';
 const AI_ID = 'viora-ai';
@@ -48,8 +49,9 @@ function cleanBrand(value) {
   const brand = clean(value, 20).toLowerCase();
   return COMMUNITY_BRANDS.has(brand) ? brand : 'viora';
 }
+/* B2 stores only the pin pointer. The text is read from SQLite when the channel is shown. */
 function pinnedMessage(message) {
-  return { id: message.id, author: message.author?.name || 'Viora member', content: clean(message.content, 240) || 'Sent an attachment', at: message.createdAt || '' };
+  return { id: message.id, author: message.author?.name || 'Viora member', at: message.createdAt || '' };
 }
 const normEmail = value => String(value || '').trim().toLowerCase();
 const uidOf = email => crypto.createHash('sha256').update(normEmail(email)).digest('hex').slice(0, 24);
@@ -123,6 +125,11 @@ export function createCommunityService(deps) {
   const mediaBase = String(deps.apiBase || '').replace(/\/$/, '');
   const now = deps.now || (() => Date.now());
   const newId = deps.newId || (() => crypto.randomUUID());
+  /* Text messages live in the auth server's SQLite database, never in B2. Tests can inject a store, and a second
+     service created from the same deps sees the same history because the store is attached to deps. */
+  const messageStore = deps.messageStore || (deps.messageStore = createMessageStore({
+    file: deps.messageDbPath || ':memory:', secret: deps.messageSecret || '', now
+  }));
   const cache = new Map();
   const locks = new Map();
   const hits = new Map();
@@ -141,9 +148,7 @@ export function createCommunityService(deps) {
     index: 'community/index.json',
     channels: 'community/channels.json',
     community: id => 'community/c/' + id + '.json',
-    messages: id => 'community/messages/' + id + '.json',
     dm: id => 'community/dm/' + id + '.json',
-    dmMessages: id => 'community/dm-messages/' + id + '.json',
     user: id => 'community/user/' + id + '.json',
     notifications: id => 'community/notifications/' + id + '.json',
     reminders: 'community/reminders.json',
@@ -317,15 +322,32 @@ export function createCommunityService(deps) {
   function messageView(message, me) {
     if (message.privateTo && message.privateTo !== me) return null;
     return {
-      id: message.id, scopeType: message.scopeType, scopeId: message.scopeId,
+      id: message.id, scopeType: message.scopeType, scopeId: message.scopeId, seq: message.seq,
       author: message.author, content: message.content, createdAt: message.createdAt,
       editedAt: message.editedAt || '', deleted: !!message.deleted, ai: !!message.ai,
       replyTo: message.replyTo || null, threadId: message.threadId || '', reactions: message.reactions || {},
       attachments: (message.attachments || []).map(attachmentView),
       tasks: message.tasks || null, poll: message.poll || null, action: message.action || null,
       regenerable: !!(message.ai && message.prompt && message.promptBy === me && !message.action && !message.tasks && !message.poll),
+      ...(message.ai && message.prompt && message.promptBy === me ? { prompt: message.prompt } : {}),
       private: !!message.privateTo
     };
+  }
+  /* A sender sees the delivery state of their own message; other people see the message only. */
+  function withMessageStatus(scopeType, scopeId, message, meId) {
+    const view = messageView(message, meId);
+    if (!view) return null;
+    const status = messageStore.messageStatus(scopeType, scopeId, message, meId);
+    if (status) Object.assign(view, status);
+    return view;
+  }
+  function rememberMembers(scopeType, scopeId, members) {
+    try { messageStore.setMembers(scopeType, scopeId, members); } catch {}
+  }
+  function emitStatus(scopeType, scopeId, message) {
+    if (!message) return;
+    const status = messageStore.statusOf(scopeType, scopeId, message.id);
+    emit([message.author?.id].filter(Boolean), 'message-status', { scopeType, scopeId, messageId: message.id, ...status });
   }
   function channelAccess(c, channel, me) {
     const member = c.members?.[me];
@@ -341,10 +363,15 @@ export function createCommunityService(deps) {
   function canManage(c, me) { return (RANK[c.members?.[me]?.role] || 0) >= RANK.admin; }
   function channelView(c, channel, me, unread) {
     const member = c.members[me];
+    let pinned = channel.pinned || null;
+    if (pinned?.id) {
+      const message = messageStore.get('channel', channel.id, pinned.id);
+      if (message && !message.deleted) pinned = { ...pinned, content: clean(message.content, 240) || 'Sent an attachment' };
+    }
     return { id: channel.id, name: channel.name, type: channel.type, topic: channel.topic || '',
       members: channel.type === 'private' ? (channel.members || []).filter(id => c.members[id]) : [],
       unread: unread || 0, canPost: canPost(c, channel, me), canManage: RANK[member.role] >= RANK.admin,
-      design: channel.design || null, pinned: channel.pinned || null };
+      design: channel.design || null, pinned };
   }
   function communityView(c, me, unread = {}) {
     return { id: c.id, name: c.name, description: c.description, visibility: c.visibility,
@@ -406,9 +433,103 @@ export function createCommunityService(deps) {
         return { readIds, unread: box.items.filter(x => !x.read).length };
       });
       emit([me.id], 'read', { scopeType, scopeId, readIds, unread });
+      for (const message of messageStore.markScopeRead(me.id, scopeType, scopeId)) emitStatus(scopeType, scopeId, message);
     } catch (error) {
       console.error('[community] could not mark the chat as read:', error?.message || error);
     }
+  }
+
+  /* ---------- durable offline delivery ---------- */
+  /* Every chat this account may read. B2 still knows community membership; when it is unavailable the mirror in
+     SQLite answers instead, so messages that are already known keep working. */
+  async function visibleScopes(me) {
+    const map = new Map();
+    if (!b2Ready()) {
+      for (const scope of messageStore.scopesFor(me.id)) map.set(scope.scopeType + ':' + scope.scopeId, { ...scope, members: messageStore.members(scope.scopeType, scope.scopeId) });
+      return map;
+    }
+    try {
+      const doc = await getUser(me.id);
+      await Promise.all([...new Set(doc.conversations || [])].map(async id => {
+        const conv = await getConversation(id);
+        if (conv?.members?.some(m => m.id === me.id)) map.set('dm:' + id, { scopeType: 'dm', scopeId: id, members: conv.members });
+      }));
+      const index = await readIndex();
+      await Promise.all(index.communities.filter(meta => (doc.joined || []).includes(meta.id)).map(async meta => {
+        const c = await getCommunity(meta.id);
+        if (!c?.members?.[me.id]) return;
+        for (const ch of c.channels) if (channelAccess(c, ch, me.id)) {
+          const ids = await recipientsForChannel(c, ch);
+          map.set('channel:' + ch.id, { scopeType: 'channel', scopeId: ch.id, members: ids.map(id => c.members[id] || id) });
+        }
+      }));
+      for (const scope of map.values()) rememberMembers(scope.scopeType, scope.scopeId, scope.members);
+      return map;
+    } catch (error) {
+      for (const scope of messageStore.scopesFor(me.id)) map.set(scope.scopeType + ':' + scope.scopeId, { ...scope, members: messageStore.members(scope.scopeType, scope.scopeId) });
+      if (map.size) return map;
+      throw error;
+    }
+  }
+  /* One incremental page chain: messages changed after the cursor, their current state, sender statuses and deletions. */
+  async function syncMessages(me, since) {
+    let cursor = Math.max(0, Math.floor(Number(since) || 0));
+    const scopes = await visibleScopes(me);
+    const messages = new Map(), statuses = new Map(), deleted = new Map(), touched = new Map();
+    let hasMore = false;
+    for (let round = 0; ; round++) {
+      const page = messageStore.changesSince(cursor, 250);
+      for (const change of page.changes) {
+        const key = change.scopeType + ':' + change.scopeId;
+        const scope = scopes.get(key);
+        if (!scope) continue;
+        touched.set(key, scope);
+        const message = messageStore.get(change.scopeType, change.scopeId, change.messageId);
+        if (!message || (message.privateTo && message.privateTo !== me.id)) continue;
+        if (message.deleted) {
+          deleted.set(key + '|' + message.id, { scopeType: change.scopeType, scopeId: change.scopeId, messageId: message.id });
+          messages.delete(key + '|' + message.id);
+          continue;
+        }
+        messages.set(key + '|' + message.id, withMessageStatus(change.scopeType, change.scopeId, message, me.id));
+        if (message.author?.id === me.id) statuses.set(key + '|' + message.id, { scopeType: change.scopeType, scopeId: change.scopeId, messageId: message.id, ...messageStore.statusOf(change.scopeType, change.scopeId, message.id) });
+      }
+      cursor = page.cursor;
+      if (!page.hasMore) break;
+      if (round >= 7) { hasMore = true; break; }
+    }
+    const dms = [...new Set([...touched.values()].filter(scope => scope.scopeType === 'dm').map(scope => scope.scopeId))]
+      .map(id => ({ id, members: (scopes.get('dm:' + id)?.members || messageStore.members('dm', id)).map(member => publicUser(member, statusOf(member.id))) }));
+    /* Read markers for the touched chats, so reading on one device clears the unread state on another. */
+    const reads = [...touched.values()].map(scope => ({ scopeType: scope.scopeType, scopeId: scope.scopeId, readAt: messageStore.readAt(scope.scopeType, scope.scopeId, me.id) })).filter(item => item.readAt);
+    return { cursor, hasMore, messages: [...messages.values()], statuses: [...statuses.values()], deleted: [...deleted.values()], dms, reads };
+  }
+  /* A device confirms the messages it saved, one scope at a time. The sender's status becomes Delivered. */
+  async function acknowledgeDelivery(me, items) {
+    const groups = new Map();
+    for (const item of (Array.isArray(items) ? items : []).slice(0, 300)) {
+      const type = item?.scopeType === 'dm' ? 'dm' : 'channel';
+      const scopeId = clean(item?.scopeId, 80), messageId = clean(item?.messageId, 80);
+      if (!scopeId || !messageId) continue;
+      const key = type + ':' + scopeId;
+      if (!groups.has(key)) groups.set(key, { type, scopeId, ids: new Set() });
+      groups.get(key).ids.add(messageId);
+    }
+    let delivered = 0;
+    for (const group of groups.values()) {
+      let allowed = false;
+      try { allowed = !!(await scopeAccess(me, group.type, group.scopeId)); } catch { allowed = !b2Ready(); }
+      if (!allowed) allowed = messageStore.members(group.type, group.scopeId).some(member => member.id === me.id);
+      if (!allowed) continue;
+      for (const messageId of group.ids) {
+        if (!messageStore.markDelivered(me.id, group.type, group.scopeId, messageId)) continue;
+        delivered += 1;
+        const message = messageStore.get(group.type, group.scopeId, messageId);
+        if (message) emitStatus(group.type, group.scopeId, message);
+      }
+    }
+    if (delivered) emit([me.id], 'relay', {});
+    return { ok: true, delivered };
   }
 
   /* ---------- communities ---------- */
@@ -418,7 +539,14 @@ export function createCommunityService(deps) {
     const c = await read(K.community(id), null, 15000);
     return c && !c.deleted ? c : null;
   }
-  async function saveCommunity(c) { audienceCache.clear(); return write(K.community(c.id), c, 15000); }
+  async function saveCommunity(c) {
+    audienceCache.clear();
+    /* Older pins stored the message text in B2. Keep only the pointer; the text is read from SQLite. */
+    for (const ch of c.channels || []) if (ch.pinned && Object.prototype.hasOwnProperty.call(ch.pinned, 'content')) delete ch.pinned.content;
+    const saved = await write(K.community(c.id), c, 15000);
+    for (const ch of c.channels || []) rememberMembers('channel', ch.id, Object.keys(c.members || {}).filter(id => channelAccess(c, ch, id)).map(id => c.members[id]));
+    return saved;
+  }
   async function channelIndex() { return read(K.channels, { map: {} }, 30000); }
   async function rememberChannel(channelId, communityId) {
     const map = await channelIndex();
@@ -544,9 +672,8 @@ export function createCommunityService(deps) {
       const pinId = clean(body.pinMessageId, 80);
       if (!pinId) delete channel.pinned;
       else {
-        const box = await read(K.messages(channel.id), { messages: [] }, 3000);
-        const message = box.messages.find(m => m.id === pinId && !m.deleted);
-        if (!message) throw httpError(404, 'That message is not in this channel.');
+        const message = messageStore.get('channel', channel.id, pinId);
+        if (!message || message.deleted) throw httpError(404, 'That message is not in this channel.');
         if (message.privateTo) throw httpError(400, 'A private message cannot be pinned for everyone.');
         channel.pinned = { ...pinnedMessage(message), pinnedAt: iso(now()) };
       }
@@ -581,6 +708,7 @@ export function createCommunityService(deps) {
     c.channels = c.channels.filter(ch => ch.id !== channelId);
     await saveCommunity(c);
     await forgetChannel(channelId);
+    messageStore.deleteScope('channel', channelId);
     emit(Object.keys(c.members), 'channel-deleted', { communityId: c.id, channelId });
     return { ok: true };
   }
@@ -595,15 +723,9 @@ export function createCommunityService(deps) {
     }
     return [...found];
   }
-  async function addMessageToScope(scopeType, scopeId, message) {
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
-    return withLock(key, async () => {
-      const box = await read(key, { messages: [] }, 3000);
-      box.messages.push(message);
-      /* Keep the full history: messages must remain available after a reload, on another device and after a restart. */
-      await write(key, box, 3000);
-      return message;
-    });
+  async function addMessageToScope(scopeType, scopeId, message, recipients = []) {
+    /* The SQLite store keeps the full history, de-duplicates retries by message id and records who must confirm delivery. */
+    return messageStore.insert(scopeType, scopeId, message, recipients).message;
   }
   /* The message a threaded reply hangs under. Threads are one level deep, so a reply to a reply joins the same thread. */
   async function threadOf(scopeType, scopeId, id, meId) {
@@ -628,20 +750,22 @@ export function createCommunityService(deps) {
     };
     const threadId = await threadOf('channel', channelId, body.threadId, me.id);
     if (threadId) message.threadId = threadId;
-    await addMessageToScope('channel', channelId, message);
-    posted(me);
     const recipients = await recipientsForChannel(c, channel);
+    rememberMembers('channel', channelId, recipients.map(id => c.members[id] || id));
+    const saved = await addMessageToScope('channel', channelId, message, recipients);
+    if (saved?.seq) message.seq = saved.seq;
+    posted(me);
     emit(recipients, 'message', { message: messageView(message, me.id), channelId, communityId: c.id });
     for (const id of recipients) if (id !== me.id) emit([id], 'unread', { scopeType: 'channel', scopeId: channelId, delta: 1 });
     notifyMentions(c, channel, message, recipients, me).catch(() => {});
     const mentioned = new Set(mentionIds(content, c));
     for (const id of recipients.slice(0, 10)) {
       if (id === me.id || hub.has(id) || mentioned.has(id)) continue;
-      notify(c.members[id], 'message', me.name + ' in #' + channel.name + ': ' + clean(content || 'Sent an attachment', 90), { type: 'channel', communityId: c.id, channelId, messageId: message.id }).catch(() => {});
+      notify(c.members[id], 'message', me.name + ' sent a message in #' + channel.name, { type: 'channel', communityId: c.id, channelId, messageId: message.id }).catch(() => {});
     }
     const aiTrigger = /^\s*\/ai\b/i.test(content) || /@viora\b/i.test(content);
     if (aiTrigger) track(runAI(me, 'channel', channelId, content, c, channel, null, message.threadId || message.id));
-    return messageView(message, me.id);
+    return withMessageStatus('channel', channelId, message, me.id);
   }
   async function notifyMentions(c, channel, message, recipients, me) {
     const ids = mentionIds(message.content, c).filter(id => id !== me.id);
@@ -662,7 +786,11 @@ export function createCommunityService(deps) {
       createdBy: conv.createdBy, createdAt: conv.createdAt };
   }
   async function getConversation(id) { return read(K.dm(id), null, 8000); }
-  async function saveConversation(conv) { return write(K.dm(conv.id), conv, 8000); }
+  async function saveConversation(conv) {
+    const saved = await write(K.dm(conv.id), conv, 8000);
+    rememberMembers('dm', conv.id, conv.members || []);
+    return saved;
+  }
   async function startDM(me, body) {
     const doc = await getUser(me.id);
     const requested = Array.isArray(body.memberIds) ? unique(body.memberIds.map(String)) : [String(body.userId || '')].filter(Boolean);
@@ -683,6 +811,7 @@ export function createCommunityService(deps) {
       id = 'dm-' + token([me.id, other.id].sort().join('|'));
       const existing = await getConversation(id);
       if (existing) {
+        rememberMembers('dm', id, existing.members || []);
         for (const member of existing.members) await updateUser(member.id, doc => { doc.conversations = unique([...(doc.conversations || []), id]); });
         return dmView(existing, me);
       }
@@ -714,63 +843,64 @@ export function createCommunityService(deps) {
       replyTo: reply ? { id: reply.id, author: reply.author?.name || 'Viora AI', content: clean(reply.content, 160) } : null };
     const threadId = await threadOf('dm', conversationId, body.threadId, me.id);
     if (threadId) message.threadId = threadId;
-    await addMessageToScope('dm', conversationId, message);
+    rememberMembers('dm', conversationId, conv.members);
+    const saved = await addMessageToScope('dm', conversationId, message, otherIds);
+    if (saved?.seq) message.seq = saved.seq;
     posted(me);
     for (const member of conv.members) emit([member.id], 'message', { message: messageView(message, member.id), conversationId });
     for (const member of conv.members) {
       if (member.id === me.id) continue;
       if (hub.has(member.id)) emit([member.id], 'unread', { scopeType: 'dm', scopeId: conversationId, delta: 1 });
-      else await notify(member, 'message', me.name + ': ' + clean(content || 'Sent an attachment', 90), { type: 'dm', dmId: conversationId, messageId: message.id });
+      else await notify(member, 'message', me.name + ' sent you a message', { type: 'dm', dmId: conversationId, messageId: message.id });
     }
     if (/^\s*\/ai\b/i.test(content) || /@viora\b/i.test(content)) track(runAI(me, 'dm', conversationId, content, null, null, conv, message.threadId || message.id));
-    return messageView(message, me.id);
+    return withMessageStatus('dm', conversationId, message, me.id);
   }
   async function findMessage(scopeType, scopeId, messageId, meId = '') {
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
-    const box = await read(key, { messages: [] }, 3000);
-    return box.messages.find(m => m.id === messageId && (!m.privateTo || m.privateTo === meId)) || null;
+    const message = messageStore.get(scopeType, scopeId, messageId);
+    return message && (!message.privateTo || message.privateTo === meId) ? message : null;
   }
   async function updateMessage(me, messageId, body) {
     const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
     const scopeId = clean(body.scopeId, 80);
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const key = 'msg:' + scopeType + ':' + scopeId;
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot change this message.');
     return withLock(key, async () => {
-      const box = await read(key, { messages: [] }, 3000);
-      const message = box.messages.find(m => m.id === messageId);
+      const message = messageStore.get(scopeType, scopeId, messageId);
       if (!message || (message.privateTo && message.privateTo !== me.id)) throw httpError(404, 'Message not found.');
-      const access = await scopeAccess(me, scopeType, scopeId);
-      if (!access) throw httpError(403, 'You cannot change this message.');
       if (message.author?.id !== me.id && !(scopeType === 'channel' && RANK[access.member?.role] >= RANK.moderator)) throw httpError(403, 'You can only edit your own messages.');
       const content = clean(body.content, LIMITS.message);
       if (!content) throw httpError(400, 'A message cannot be empty.');
       message.content = content; message.editedAt = iso(now());
-      await write(key, box, 3000);
+      messageStore.save(scopeType, scopeId, message);
       if (scopeType === 'channel' && access.channel?.pinned?.id === messageId) {
         access.channel.pinned = { ...pinnedMessage(message), pinnedAt: access.channel.pinned.pinnedAt || iso(now()) };
         await saveCommunity(access.community);
       }
       for (const id of access.recipients) emit([id], 'message-update', { message: messageView(message, id), scopeType, scopeId });
-      return messageView(message, me.id);
+      emit(access.recipients, 'relay', {});
+      return withMessageStatus(scopeType, scopeId, message, me.id);
     });
   }
   async function deleteMessage(me, messageId, body) {
     const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
     const scopeId = clean(body.scopeId, 80);
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const key = 'msg:' + scopeType + ':' + scopeId;
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot delete this message.');
     return withLock(key, async () => {
-      const box = await read(key, { messages: [] }, 3000);
-      const message = box.messages.find(m => m.id === messageId);
+      const message = messageStore.get(scopeType, scopeId, messageId);
       if (!message || (message.privateTo && message.privateTo !== me.id)) throw httpError(404, 'Message not found.');
-      const access = await scopeAccess(me, scopeType, scopeId);
-      if (!access) throw httpError(403, 'You cannot delete this message.');
       if (message.author?.id !== me.id && !(scopeType === 'channel' && RANK[access.member?.role] >= RANK.moderator)) throw httpError(403, 'You can only delete your own messages.');
       message.deleted = true; message.content = ''; message.attachments = []; message.tasks = null; message.poll = null;
-      await write(key, box, 3000);
+      messageStore.save(scopeType, scopeId, message);
       if (scopeType === 'channel' && access.channel?.pinned?.id === messageId) {
         delete access.channel.pinned;
         await saveCommunity(access.community);
       }
       emit(access.recipients, 'message-delete', { messageId, scopeType, scopeId });
+      emit(access.recipients, 'relay', {});
       return { ok: true };
     });
   }
@@ -791,57 +921,57 @@ export function createCommunityService(deps) {
     const scopeId = clean(body.scopeId, 80);
     const emoji = clean(body.emoji, 8);
     if (!emoji) throw httpError(400, 'Choose a reaction.');
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const key = 'msg:' + scopeType + ':' + scopeId;
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot react here.');
     return withLock(key, async () => {
-      const access = await scopeAccess(me, scopeType, scopeId);
-      if (!access) throw httpError(403, 'You cannot react here.');
-      const box = await read(key, { messages: [] }, 3000);
-      const message = box.messages.find(m => m.id === messageId);
+      const message = messageStore.get(scopeType, scopeId, messageId);
       if (!message || (message.privateTo && message.privateTo !== me.id)) throw httpError(404, 'Message not found.');
       const list = message.reactions[emoji] || [];
       message.reactions[emoji] = list.includes(me.id) ? list.filter(id => id !== me.id) : [...list, me.id];
       if (!message.reactions[emoji].length) delete message.reactions[emoji];
-      await write(key, box, 3000);
+      messageStore.save(scopeType, scopeId, message);
       for (const id of access.recipients) emit([id], 'message-update', { message: messageView(message, id), scopeType, scopeId });
-      return messageView(message, me.id);
+      emit(access.recipients, 'relay', {});
+      return withMessageStatus(scopeType, scopeId, message, me.id);
     });
   }
   async function toggleTask(me, messageId, taskId, body) {
     const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
     const scopeId = clean(body.scopeId, 80);
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const key = 'msg:' + scopeType + ':' + scopeId;
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot change this checklist.');
     return withLock(key, async () => {
-      const access = await scopeAccess(me, scopeType, scopeId);
-      if (!access) throw httpError(403, 'You cannot change this checklist.');
-      const box = await read(key, { messages: [] }, 3000);
-      const message = box.messages.find(m => m.id === messageId);
+      const message = messageStore.get(scopeType, scopeId, messageId);
       if (!message || (message.privateTo && message.privateTo !== me.id) || !message.tasks) throw httpError(404, 'Checklist not found.');
       const task = message.tasks.find(t => t.id === taskId);
       if (!task) throw httpError(404, 'Checklist item not found.');
       task.done = !task.done; task.doneBy = task.done ? me.name : '';
-      await write(key, box, 3000);
+      messageStore.save(scopeType, scopeId, message);
       for (const id of access.recipients) emit([id], 'message-update', { message: messageView(message, id), scopeType, scopeId });
-      return messageView(message, me.id);
+      emit(access.recipients, 'relay', {});
+      return withMessageStatus(scopeType, scopeId, message, me.id);
     });
   }
   async function vote(me, messageId, body) {
     const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
     const scopeId = clean(body.scopeId, 80);
     const optionId = clean(body.optionId, 80);
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const key = 'msg:' + scopeType + ':' + scopeId;
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot vote here.');
     return withLock(key, async () => {
-      const access = await scopeAccess(me, scopeType, scopeId);
-      if (!access) throw httpError(403, 'You cannot vote here.');
-      const box = await read(key, { messages: [] }, 3000);
-      const message = box.messages.find(m => m.id === messageId);
+      const message = messageStore.get(scopeType, scopeId, messageId);
       if (!message || (message.privateTo && message.privateTo !== me.id) || !message.poll) throw httpError(404, 'Poll not found.');
       const option = message.poll.options.find(o => o.id === optionId);
       if (!option) throw httpError(404, 'Poll option not found.');
       for (const o of message.poll.options) o.votes = (o.votes || []).filter(id => id !== me.id);
       option.votes = [...(option.votes || []), me.id];
-      await write(key, box, 3000);
+      messageStore.save(scopeType, scopeId, message);
       for (const id of access.recipients) emit([id], 'message-update', { message: messageView(message, id), scopeType, scopeId });
-      return messageView(message, me.id);
+      emit(access.recipients, 'relay', {});
+      return withMessageStatus(scopeType, scopeId, message, me.id);
     });
   }
 
@@ -864,28 +994,32 @@ export function createCommunityService(deps) {
       ...(extra.threadId ? { threadId: extra.threadId } : {}),
       ...(extra.prompt ? { prompt: clean(extra.prompt, 2000), promptBy: me.id } : {})
     };
-    await addMessageToScope(scopeType, scopeId, message);
+    let communityId = '';
+    let recipients = [me.id];
     if (scopeType === 'channel') {
       const ctx = await contextForChannel(me.id, scopeId);
-      const recipients = ctx ? (message.privateTo ? [me.id] : await recipientsForChannel(ctx.community, ctx.channel)) : [me.id];
-      for (const id of recipients) emit([id], 'message', { message: messageView(message, id), channelId: scopeId, communityId: ctx?.community.id });
+      communityId = ctx?.community.id || '';
+      recipients = ctx ? (message.privateTo ? [me.id] : await recipientsForChannel(ctx.community, ctx.channel)) : [me.id];
+      if (ctx) rememberMembers('channel', scopeId, recipients.map(id => ctx.community.members[id] || id));
     } else {
       const conv = await getConversation(scopeId);
-      const recipients = conv ? (message.privateTo ? [me.id] : conv.members.map(m => m.id)) : [me.id];
-      for (const id of recipients) emit([id], 'message', { message: messageView(message, id), conversationId: scopeId });
+      recipients = conv ? (message.privateTo ? [me.id] : conv.members.map(m => m.id)) : [me.id];
+      if (conv) rememberMembers('dm', scopeId, conv.members);
     }
+    const storedAI = await addMessageToScope(scopeType, scopeId, message);
+    if (storedAI?.seq) message.seq = storedAI.seq;
+    for (const id of recipients) emit([id], 'message', { message: messageView(message, id), ...(scopeType === 'channel' ? { channelId: scopeId, communityId } : { conversationId: scopeId }) });
     return message;
   }
   async function updateAIMessage(me, message, content, action) {
-    const key = message.scopeType === 'channel' ? K.messages(message.scopeId) : K.dmMessages(message.scopeId);
+    const key = 'msg:' + message.scopeType + ':' + message.scopeId;
     return withLock(key, async () => {
-      const box = await read(key, { messages: [] }, 3000);
-      const stored = box.messages.find(m => m.id === message.id);
+      const stored = messageStore.get(message.scopeType, message.scopeId, message.id);
       if (!stored) return null;
       stored.content = clean(content, 8000);
       stored.action = action || stored.action;
       stored.editedAt = iso(now());
-      await write(key, box, 3000);
+      messageStore.save(message.scopeType, message.scopeId, stored);
       if (message.scopeType === 'channel') {
         const ctx = await contextForChannel(me.id, message.scopeId);
         const recipients = stored.privateTo ? [me.id] : (ctx ? await recipientsForChannel(ctx.community, ctx.channel) : [me.id]);
@@ -904,9 +1038,7 @@ export function createCommunityService(deps) {
     return generate({ messages: [{ role: 'system', content: system }, { role: 'user', content: (history ? 'Recent conversation:\n' + history + '\n\n' : '') + 'Request: ' + prompt }], maxTokens: 700, persona: true });
   }
   async function recentContext(scopeType, scopeId, meId, threadId = '') {
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
-    const box = await read(key, { messages: [] }, 3000);
-    const visible = box.messages.filter(m => !m.privateTo || m.privateTo === meId);
+    const visible = messageStore.list(scopeType, scopeId, { limit: 120, viewerId: meId }).messages;
     /* A follow-up in a thread is answered from that thread; a new question from the recent chat. */
     const thread = visible.filter(m => m.id === threadId || m.threadId === threadId);
     return (thread.length > 1 ? thread : visible).slice(-12)
@@ -1023,10 +1155,8 @@ export function createCommunityService(deps) {
     if (!rate(me.id, 'ai-regenerate', 6, 60e3)) throw httpError(429, 'Please wait a moment before regenerating again.');
     const access = await scopeAccess(me, scopeType, scopeId);
     if (!access) throw httpError(403, 'You cannot regenerate this reply.');
-    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
-    const box = await read(key, { messages: [] }, 3000);
-    const stored = box.messages.find(m => m.id === messageId && (!m.privateTo || m.privateTo === me.id));
-    if (!stored || !stored.ai || stored.deleted) throw httpError(404, 'That reply cannot be regenerated.');
+    const stored = messageStore.get(scopeType, scopeId, messageId);
+    if (!stored || (stored.privateTo && stored.privateTo !== me.id) || !stored.ai || stored.deleted) throw httpError(404, 'That reply cannot be regenerated.');
     if (!stored.prompt || stored.action || stored.tasks || stored.poll) throw httpError(400, 'This reply has a fixed result. Ask Viora again for a new one.');
     if (stored.promptBy !== me.id) throw httpError(403, 'Only the person who asked can regenerate this reply.');
     const status = state => emit(access.recipients, 'ai-status', { ...aiScope(scopeType, scopeId), userId: me.id, state });
@@ -1168,12 +1298,10 @@ export function createCommunityService(deps) {
   /* ---------- bootstrap and search ---------- */
   async function unreadFor(c, meId) {
     const doc = await getUser(meId);
-    const counts = await Promise.all(c.channels.filter(ch => channelAccess(c, ch, meId)).map(async ch => {
+    return Object.fromEntries(c.channels.filter(ch => channelAccess(c, ch, meId)).map(ch => {
       const readAt = doc.reads?.[ch.id] || '';
-      const box = await read(K.messages(ch.id), { messages: [] }, 4000);
-      return [ch.id, box.messages.filter(m => (!m.privateTo || m.privateTo === meId) && m.author?.id !== meId && (!readAt || m.createdAt > readAt)).length];
+      return [ch.id, messageStore.unreadCount('channel', ch.id, meId, readAt)];
     }));
-    return Object.fromEntries(counts);
   }
   async function bootstrap(me, light = false) {
     const doc = await ensureUser(me);
@@ -1186,15 +1314,14 @@ export function createCommunityService(deps) {
         const c = await getCommunity(id);
         return c?.members[me.id] ? { id, view: communityView(c, me.id, light ? {} : await unreadFor(c, me.id)) } : { id, gone: true };
       })),
-      Promise.all([...new Set(light ? [] : doc.conversations || [])].slice(-40).map(async id => {
+      Promise.all([...new Set(doc.conversations || [])].slice(-40).map(async id => {
         const conv = await getConversation(id);
         if (!conv || !conv.members.some(m => m.id === me.id)) return null;
-        const box = await read(K.dmMessages(id), { messages: [] }, 4000);
-        const visible = box.messages.filter(m => !m.privateTo || m.privateTo === me.id);
-        const last = visible.slice(-1)[0];
+        if (light) return { ...(await dmView(conv, me)), last: null, unread: 0 };
+        const last = messageStore.last('dm', id, me.id);
         const readAt = doc.dmReads?.[id] || '';
-        return { ...(await dmView(conv, me)), last: last ? { content: last.deleted ? 'Message deleted' : clean(last.content, 90), at: last.createdAt, author: last.author?.name || '', ai: !!last.ai } : null,
-          unread: visible.filter(m => m.author?.id !== me.id && (!readAt || m.createdAt > readAt)).length };
+        return { ...(await dmView(conv, me)), last: last ? { content: clean(last.content, 90), at: last.createdAt, author: last.author?.name || '', ai: !!last.ai } : null,
+          unread: messageStore.unreadCount('dm', id, me.id, readAt) };
       }))
     ]);
     const communities = found.filter(x => !x.gone).map(x => x.view);
@@ -1253,22 +1380,18 @@ export function createCommunityService(deps) {
       if (!c) continue;
       for (const ch of c.channels) {
         if (!channelAccess(c, ch, me.id) || results.length >= LIMITS.search) continue;
-        const box = await read(K.messages(ch.id), { messages: [] }, 4000);
-        for (const m of box.messages) {
+        for (const m of messageStore.search('channel', ch.id, query, me.id, LIMITS.search - results.length)) {
           if (results.length >= LIMITS.search) break;
-          if (m.deleted || (m.privateTo && m.privateTo !== me.id)) continue;
-          if (m.content.toLowerCase().includes(query)) results.push({ scopeType: 'channel', scopeId: ch.id, channelName: ch.name, communityId: c.id, communityName: c.name, messageId: m.id, content: clean(m.content, 180), author: m.author?.name || 'Viora AI', createdAt: m.createdAt });
+          results.push({ scopeType: 'channel', scopeId: ch.id, channelName: ch.name, communityId: c.id, communityName: c.name, messageId: m.id, content: clean(m.content, 180), author: m.author?.name || 'Viora AI', createdAt: m.createdAt });
         }
       }
     }
     for (const id of doc.conversations || []) {
       const conv = await getConversation(id);
       if (!conv) continue;
-      const box = await read(K.dmMessages(id), { messages: [] }, 4000);
-      for (const m of box.messages) {
+      for (const m of messageStore.search('dm', id, query, me.id, LIMITS.search - results.length)) {
         if (results.length >= LIMITS.search) break;
-        if (m.deleted || (m.privateTo && m.privateTo !== me.id)) continue;
-        if (m.content.toLowerCase().includes(query)) results.push({ scopeType: 'dm', scopeId: id, channelName: conv.type === 'group' ? conv.name : 'Direct message', messageId: m.id, content: clean(m.content, 180), author: m.author?.name || 'Viora AI', createdAt: m.createdAt });
+        results.push({ scopeType: 'dm', scopeId: id, channelName: conv.type === 'group' ? conv.name : 'Direct message', messageId: m.id, content: clean(m.content, 180), author: m.author?.name || 'Viora AI', createdAt: m.createdAt });
       }
     }
     return results.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, LIMITS.search);
@@ -1426,43 +1549,107 @@ export function createCommunityService(deps) {
     const short = value => value == null || JSON.stringify(value).length <= 6000 ? value || null : null;
     const content = clean(input.content, input.ai ? 8000 : 4000);
     if (!content && !attachments.length) throw httpError(400, 'Write a message or add a file.');
-    return { id, content, attachments, ai: !!input.ai, threadId: clean(input.threadId, 80), replyTo: short(input.replyTo), tasks: short(input.tasks), poll: short(input.poll) };
+    return { id, content, attachments, ai: !!input.ai, threadId: clean(input.threadId, 80), replyTo: short(input.replyTo), tasks: short(input.tasks), poll: short(input.poll),
+      ...(input.ai && input.prompt ? { prompt: clean(input.prompt, 2000) } : {}) };
   }
   async function relay(me, body) {
     if (!rate(me.id, 'relay', 120, 60e3)) throw httpError(429, 'You are sending messages too quickly.');
     const kind = RELAY_KINDS.includes(body.kind) ? body.kind : '';
     if (!kind) throw httpError(400, 'That cannot be sent.');
-    const item = { id: newId(), kind, at: iso(now()), from: { id: me.id, name: me.name, avatar: me.avatar || '' } };
-    let ids;
+    let scopeType, scopeId, recipients = [], community = null, channel = null, to = '';
     if (body.scopeType === 'channel') {
-      const c = await getCommunity(clean(body.communityId, 80));
-      const channel = c?.channels?.find(x => x.id === body.scopeId);
-      if (!c || !channel || !channelAccess(c, channel, me.id)) throw httpError(403, 'You are not in that channel.');
-      if (kind === 'message' && !canPost(c, channel, me.id)) throw httpError(403, 'You cannot post in this channel.');
-      Object.assign(item, { scopeType: 'channel', scopeId: channel.id, communityId: c.id });
-      item.from.role = c.members[me.id].role;
-      ids = (await recipientsForChannel(c, channel)).filter(id => id !== me.id);
+      scopeType = 'channel';
+      community = await getCommunity(clean(body.communityId, 80));
+      channel = community?.channels?.find(x => x.id === body.scopeId);
+      if (!community || !channel || !channelAccess(community, channel, me.id)) throw httpError(403, 'You are not in that channel.');
+      if (kind === 'message' && !canPost(community, channel, me.id)) throw httpError(403, 'You cannot post in this channel.');
+      scopeId = channel.id;
+      recipients = await recipientsForChannel(community, channel);
+      rememberMembers('channel', scopeId, recipients.map(id => community.members[id] || id));
     } else {
-      const to = clean(body.to, 80);
+      to = clean(body.to, 80);
       const doc = await getUser(me.id);
       if (!doc.friends.some(f => f.id === to) || await blockedBetween(me, to)) throw httpError(403, 'You can only message your friends.');
-      item.scopeType = 'dm';
-      ids = [to];
+      scopeType = 'dm';
+      scopeId = 'dm-' + token([me.id, to].sort().join('|'));
+      let conv = await getConversation(scopeId);
+      if (!conv) {
+        const target = await resolveUser(to).catch(() => null);
+        conv = { id: scopeId, type: 'dm', name: '', createdBy: me.id, createdAt: iso(now()),
+          members: [{ id: me.id, name: me.name, avatar: me.avatar || '' }, { id: to, name: target?.name || nameFallback(to), avatar: target?.avatar || '' }] };
+        await saveConversation(conv);
+      }
+      recipients = conv.members.map(member => member.id);
+      rememberMembers('dm', scopeId, conv.members);
+      for (const member of conv.members) await updateUser(member.id, doc => { doc.conversations = unique([...(doc.conversations || []), scopeId]); });
     }
-    if (kind === 'message') item.message = relayMessage(body.message);
-    else {
-      item.messageId = clean(body.messageId, 80);
-      if (kind === 'edit') item.content = clean(body.content, 8000);
-      if (kind === 'reaction') Object.assign(item, { emoji: clean(body.emoji, 8), on: !!body.on });
-      if (kind === 'tasks') Object.assign(item, { taskId: clean(body.taskId, 80), done: !!body.done });
-      if (kind === 'vote') item.optionId = clean(body.optionId, 80);
+    const otherIds = recipients.filter(id => id !== me.id);
+    if (kind === 'message') {
+      const input = relayMessage(body.message);
+      const sentAt = Date.parse(body.message?.createdAt);
+      const message = {
+        ...input, scopeType, scopeId, author: input.ai ? publicUser(AI_USER) : publicUser(me), reactions: {},
+        createdAt: Number.isFinite(sentAt) && sentAt <= now() + 5 * 60e3 ? new Date(sentAt).toISOString() : iso(now()),
+        ...(input.ai ? { ai: true, promptBy: me.id } : {})
+      };
+      const saved = messageStore.insert(scopeType, scopeId, message, otherIds);
+      if (!saved.duplicate) {
+        posted(me);
+        for (const id of recipients) emit([id], 'message', { message: messageView(saved.message, id), ...(scopeType === 'channel' ? { channelId: scopeId, communityId: community.id } : { conversationId: scopeId }) });
+        emit(recipients, 'relay', {});
+        if (scopeType === 'channel') {
+          const mentioned = new Set(mentionIds(saved.message.content, community));
+          for (const id of otherIds) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
+          notifyMentions(community, channel, saved.message, recipients, me).catch(() => {});
+          for (const id of otherIds.slice(0, 10)) if (!hub.has(id) && !mentioned.has(id)) notify(community.members[id], 'message', me.name + ' sent a message in #' + channel.name, { type: 'channel', communityId: community.id, channelId: scopeId, messageId: saved.message.id }).catch(() => {});
+        } else {
+          for (const id of otherIds) if (hub.has(id)) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
+        }
+      }
+      const status = messageStore.statusOf(scopeType, scopeId, saved.message.id);
+      return { ok: true, delivered: otherIds.length, id: saved.message.id, seq: saved.seq, scopeId, status: status.status, ...status };
     }
-    if (ids.length) await deliver(ids, item);
-    return { ok: true, delivered: ids.length };
+    /* Edits, deletes, reactions, checklist ticks and votes go to the same durable history. */
+    const messageId = clean(body.messageId, 80);
+    const message = messageStore.get(scopeType, scopeId, messageId);
+    if (!message || (message.privateTo && message.privateTo !== me.id)) throw httpError(404, 'Message not found.');
+    if (kind === 'edit') {
+      if (message.author?.id !== me.id && !(message.ai && message.promptBy === me.id)) throw httpError(403, 'You can only edit your own messages.');
+      message.content = clean(body.content, 8000); message.editedAt = iso(now());
+    } else if (kind === 'delete') {
+      if (message.author?.id !== me.id && !(scopeType === 'channel' && RANK[channelAccess(community, channel, me.id) ? community.members[me.id].role : 'member'] >= RANK.moderator)) throw httpError(403, 'You can only delete your own messages.');
+      Object.assign(message, { deleted: true, content: '', attachments: [], tasks: null, poll: null });
+    } else if (kind === 'reaction') {
+      const emoji = clean(body.emoji, 8);
+      if (!emoji) throw httpError(400, 'Choose a reaction.');
+      const list = message.reactions?.[emoji] || [];
+      message.reactions = message.reactions || {};
+      if (list.includes(me.id)) { const next = list.filter(id => id !== me.id); if (next.length) message.reactions[emoji] = next; else delete message.reactions[emoji]; }
+      else message.reactions[emoji] = [...list, me.id];
+    } else if (kind === 'tasks') {
+      const task = message.tasks?.find(t => t.id === clean(body.taskId, 80));
+      if (!task) throw httpError(404, 'Checklist item not found.');
+      task.done = !task.done; task.doneBy = task.done ? me.name : '';
+    } else if (kind === 'vote') {
+      const option = message.poll?.options.find(o => o.id === clean(body.optionId, 80));
+      if (!option) throw httpError(404, 'Poll option not found.');
+      for (const o of message.poll.options) o.votes = (o.votes || []).filter(id => id !== me.id);
+      option.votes = [...(option.votes || []), me.id];
+    }
+    messageStore.save(scopeType, scopeId, message);
+    for (const id of recipients) emit([id], kind === 'delete' ? 'message-delete' : 'message-update', { message: messageView(message, id), scopeType, scopeId });
+    emit(recipients, 'relay', {});
+    return { ok: true, delivered: 0, scopeId, ...messageStore.statusOf(scopeType, scopeId, messageId) };
   }
   async function mailbox(me) {
     const box = await read(inboxKey(me.id), { items: [] });
-    return { items: box.items.slice(0, 20), more: box.items.length > 20 };
+    const legacy = box.items || [];
+    const pending = messageStore.pendingFor(me.id, Math.max(20, 40 - legacy.length)).map(message => ({
+      id: message.id, kind: 'message', at: message.createdAt, from: message.author,
+      scopeType: message.scopeType, scopeId: message.scopeId, message
+    }));
+    const items = [...legacy, ...pending].slice(0, 20);
+    return { items, more: legacy.length + pending.length > 20 };
   }
   async function acknowledge(me, ids) {
     const done = new Set((Array.isArray(ids) ? ids : []).slice(0, 100).map(String));
@@ -1471,6 +1658,12 @@ export function createCommunityService(deps) {
       const items = box.items.filter(item => !done.has(item.id));
       if (items.length !== box.items.length) await write(inboxKey(me.id), { items });
     });
+    for (const id of done) {
+      for (const scope of messageStore.markDeliveredAny(me.id, id)) {
+        const message = messageStore.get(scope.scopeType, scope.scopeId, id);
+        if (message) emitStatus(scope.scopeType, scope.scopeId, message);
+      }
+    }
     return { ok: true };
   }
   async function createTicket(me) {
@@ -1494,7 +1687,6 @@ export function createCommunityService(deps) {
     try {
       if (path === API + '/stream' && method === 'GET') return await openStream(req, res, u);
       if (path.startsWith(API + '/media/') && method === 'GET') return await serveMedia(req, res, u);
-      if (!b2Ready()) return json(res, 503, { error: 'Community storage is not configured.' });
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
       const me = await profile(user);
@@ -1502,6 +1694,10 @@ export function createCommunityService(deps) {
       const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? await readBody(req, 24e6).catch(() => null) : {};
       if (body === null) return json(res, 400, { error: 'Invalid or too large request.' });
       const parts = path.slice(API.length + 1).split('/').filter(Boolean);
+      /* Text messages and their receipts do not need B2: they live in SQLite and are synced by cursor. */
+      if (method === 'GET' && path === API + '/sync') return json(res, 200, await syncMessages(me, u.searchParams.get('since') || 0));
+      if (method === 'POST' && path === API + '/delivery') return json(res, 200, await acknowledgeDelivery(me, body.items));
+      if (!b2Ready()) return json(res, 503, { error: 'Community storage is not configured.' });
 
       if (method === 'GET' && path === API + '/bootstrap') return json(res, 200, await bootstrap(me, u.searchParams.get('light') === '1'));
       if (method === 'GET' && path === API + '/discover') return json(res, 200, { communities: await discover(me, u.searchParams.get('q') || '') });
@@ -1592,7 +1788,7 @@ export function createCommunityService(deps) {
           }
           c.deleted = true; c.deletedAt = iso(now()); c.members = {}; c.channels = [];
           await saveCommunity(c);
-          for (const channelId of channelIds) await forgetChannel(channelId);
+          for (const channelId of channelIds) { await forgetChannel(channelId); messageStore.deleteScope('channel', channelId); }
           await auditSafe(me.email, 'community_deleted', id, 'success');
           return json(res, 200, { ok: true });
         }
@@ -1666,20 +1862,23 @@ export function createCommunityService(deps) {
           const ctx = await contextForChannel(me.id, channelId);
           if (!ctx) return json(res, 404, { error: 'Channel not found.' });
           if (!channelAccess(ctx.community, ctx.channel, me.id)) return json(res, 403, { error: 'You cannot view this channel.' });
-          const box = await read(K.messages(channelId), { messages: [] }, 3000);
           const query = clean(u.searchParams.get('q'), 80).toLowerCase();
-          let list = box.messages.filter(m => !m.deleted && (!m.privateTo || m.privateTo === me.id));
-          if (query) list = list.filter(m => m.content.toLowerCase().includes(query));
-          const before = u.searchParams.get('before');
-          if (before) { const index = list.findIndex(m => m.id === before); if (index > 0) list = list.slice(0, index); }
-          const limit = Math.min(LIMITS.page, Math.max(1, Number(u.searchParams.get('limit')) || LIMITS.page));
-          const page = list.slice(-limit);
-          return json(res, 200, { messages: page.map(m => messageView(m, me.id)), channel: channelView(ctx.community, ctx.channel, me.id), hasMore: list.length > page.length });
+          let page, hasMore;
+          if (query) {
+            const all = messageStore.list('channel', channelId, { limit: 200, viewerId: me.id }).messages.filter(m => String(m.content || '').toLowerCase().includes(query));
+            const limit = Math.min(LIMITS.page, Math.max(1, Number(u.searchParams.get('limit')) || LIMITS.page));
+            page = all.slice(-limit); hasMore = all.length > page.length;
+          } else {
+            const limit = Math.min(LIMITS.page, Math.max(1, Number(u.searchParams.get('limit')) || LIMITS.page));
+            const result = messageStore.list('channel', channelId, { limit, before: clean(u.searchParams.get('before'), 80), viewerId: me.id });
+            page = result.messages; hasMore = result.hasMore;
+          }
+          return json(res, 200, { messages: page.map(m => withMessageStatus('channel', channelId, m, me.id)), channel: channelView(ctx.community, ctx.channel, me.id), hasMore });
         }
         if (method === 'POST' && parts[2] === 'messages') {
           const message = await createChannelMessage(me, channelId, body);
           await markScopeRead(me, 'channel', channelId);
-          return json(res, 201, { message });
+          return json(res, 201, { message: withMessageStatus('channel', channelId, message, me.id) });
         }
         if (method === 'POST' && parts[2] === 'read') {
           const ctx = await contextForChannel(me.id, channelId); if (!ctx) return json(res, 404, { error: 'Channel not found.' });
@@ -1715,16 +1914,13 @@ export function createCommunityService(deps) {
         const conv = await getConversation(parts[1]);
         if (!conv || !conv.members.some(m => m.id === me.id)) return json(res, 404, { error: 'Conversation not found.' });
         if (method === 'GET' && parts[2] === 'messages') {
-          const box = await read(K.dmMessages(conv.id), { messages: [] }, 3000);
-          let list = box.messages.filter(m => !m.deleted && (!m.privateTo || m.privateTo === me.id));
-          const before = u.searchParams.get('before'); if (before) { const i = list.findIndex(m => m.id === before); if (i > 0) list = list.slice(0, i); }
-          const page = list.slice(-LIMITS.page);
-          return json(res, 200, { messages: page.map(m => messageView(m, me.id)), conversation: await dmView(conv, me.id), hasMore: list.length > page.length });
+          const { messages: page, hasMore } = messageStore.list('dm', conv.id, { limit: LIMITS.page, before: clean(u.searchParams.get('before'), 80), viewerId: me.id });
+          return json(res, 200, { messages: page.map(m => withMessageStatus('dm', conv.id, m, me.id)), conversation: await dmView(conv, me.id), hasMore });
         }
         if (method === 'POST' && parts[2] === 'messages') {
           const message = await createDMMessage(me, conv.id, body);
           await markScopeRead(me, 'dm', conv.id);
-          return json(res, 201, { message });
+          return json(res, 201, { message: withMessageStatus('dm', conv.id, message, me.id) });
         }
         if (method === 'POST' && parts[2] === 'read') { await markScopeRead(me, 'dm', conv.id); return json(res, 200, { ok: true }); }
         if (method === 'POST' && parts[2] === 'typing') {
@@ -1774,6 +1970,7 @@ export function createCommunityService(deps) {
   return {
     handle, bootstrap, tick, drainAI,
     invalidateDirectory: () => { directory.at = 0; },
+    purgeUser: email => { messageStore.deleteUser(uidOf(email)); },
     start() {
       if (timer) return;
       if (b2Ready()) refreshDirectory(); // so the first friend search is instant

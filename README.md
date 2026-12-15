@@ -364,3 +364,17 @@ Prices live only on the server. Routes (Bearer token): `GET /api/shop`, `POST /a
 (`requestId` is required for credit packs, so a retry is not charged twice) and `POST /api/shop/equip` with
 `{ kind, itemId }`. Characters and accessories are retired: points spent on them are returned once, the first time the
 account's shop is read. State stays in `customize/<sha256 of email>.json`.
+
+## Viora Community messaging (`community.js`, `community-messages.js`)
+
+Text messages live in the Viora Auth server's own SQLite database (Node's built-in `node:sqlite`), not in Backblaze B2. B2 still stores Community files, uploads, profiles, community/channel membership, friends and conversation metadata. There is no new npm package or paid database service.
+
+- **Variables**: `COMMUNITY_DB_PATH` (default `data/community.sqlite`; put it on a persistent disk in production) and `COMMUNITY_MESSAGE_KEY` (message-body encryption key; falls back to `TOKEN_SECRET`). `data/` and `*.sqlite*` are git-ignored.
+- **Durable store**: `messages` holds encrypted JSON bodies (AES-256-GCM when a key is set), a server sequence number and idempotency by client message id; `receipts` holds per-recipient delivered/read timestamps; `reads` holds each person's read marker per chat; `scope_members` mirrors chat membership for reads when B2 is unavailable. A global `changes` log is the sync cursor.
+- **Endpoints** (all require the normal Viora session and a per-chat membership check):
+  - `GET /api/community/sync?since=<cursor>` returns changed messages visible to the caller, sender statuses, deletions, touched DM metadata and the caller's read markers for those chats. Messages for other chats and other people's read markers are never returned.
+  - `POST /api/community/delivery` accepts `{ items: [{ scopeType, scopeId, messageId }] }` and confirms delivery (Delivered) for the caller. Duplicate confirmations are harmless.
+  - `POST /api/community/relay` now writes messages, edits, deletes, reactions, checklist ticks and votes to SQLite; retries with the same message id return the first copy. Invites still use the small B2 inbox.
+  - `GET /api/community/relay` (mailbox) lists pending SQLite messages plus legacy invites and `POST /api/community/relay/ack` confirms them.
+  - `POST /api/community/channels/:id/read` and `POST /api/community/dms/:id/read` stamp read receipts; senders receive `message-status` over the existing SSE stream. The stream stays SSE (the existing backend has no WebSocket endpoint); browsers reconnect with backoff and sync on reconnect.
+- **Browser cache**: `repo/assets/x/community-local.js` keeps conversations, messages, the outbox, retry state and sync cursor in IndexedDB (`viora_community_local`), never relying on localStorage for messages. Pending messages are sent in order, keep the same id across retries, show Sending/Sent/Delivered/Read or Failed with a Retry button, and sync pulls history for every device.

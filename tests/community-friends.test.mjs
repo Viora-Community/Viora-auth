@@ -102,7 +102,7 @@ test('a message waits on the server until the other person saves it', async () =
   assert.equal(inbox[0].message.content, 'hi'); assert.equal(inbox[0].from.name, 'Ann');
   await s.call(B, 'POST', '/relay/ack', { ids: [inbox[0].id] });
   assert.equal((await s.call(B, 'GET', '/relay')).body.items.length, 0);
-  assert.ok(!JSON.stringify(s.files.get(`community/inbox/${uid(B)}.json`)).includes('hi'));
+  assert.ok(!(s.files.get(`community/inbox/${uid(B)}.json`)?.items || []).some(item => JSON.stringify(item).includes('hi')));
   assert.equal((await s.call(A, 'POST', '/relay', { kind: 'message', scopeType: 'dm', to: uid(C), message: { id: 'm2', content: 'yo' } })).code, 403);
 });
 
