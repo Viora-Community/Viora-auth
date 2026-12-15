@@ -168,6 +168,8 @@ function pruneRequests(state, now) {
   state.requests = Object.fromEntries(entries.slice(-(REQUEST_MEMORY_MAX - 1))); // room for the one being added
 }
 
+export const EMERGENCY_CREDITS = 50;
+
 export class CreditError extends Error {
   constructor(status, code, message, extra = {}) { super(message); this.status = status; this.code = code; this.extra = extra; }
 }
@@ -238,11 +240,55 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
     };
   }
 
+  /* Temporary credits for when an account's balance cannot be read at all. Counted here, never taken from the
+     browser, and charged to the real balance the next time it can be read. A restart forgets them. */
+  const emergency = new Map(); // email -> { spent, charges: Map(id -> cost) }
+  const fallbackConfig = () => configCache || cleanConfig(null, defaultConfig(env));
+
+  function emergencyStatus(email) {
+    const config = fallbackConfig(), spent = emergency.get(email)?.spent || 0;
+    return {
+      enabled: true, unlimited: false, emergency: true,
+      remaining: EMERGENCY_CREDITS - spent, total: EMERGENCY_CREDITS, used: spent, bonus: 0,
+      allowance: EMERGENCY_CREDITS, windowHours: config.windowHours, resetAt: null, resetInMs: null,
+      serverTime: new Date(now()).toISOString(), costs: config.costs, recent: []
+    };
+  }
+
+  function emergencyReserve(email, { feature, cost, requestId = '' } = {}) {
+    const amount = typeof cost === 'function' ? cost(fallbackConfig()) : cost;
+    if (!Number.isInteger(amount) || amount < 0) throw new CreditError(500, 'bad_cost', 'The credit cost could not be calculated.');
+    const id = cleanRequestId(requestId) || 'auto:' + crypto.randomUUID();
+    const entry = emergency.get(email) || { spent: 0, charges: new Map() };
+    if (entry.charges.has(id)) throw new CreditError(409, 'duplicate_request', 'This request was already received, so it was not charged again.', { credits: emergencyStatus(email) });
+    if (amount > EMERGENCY_CREDITS - entry.spent) throw new CreditError(402, 'out_of_credits', 'Your temporary credits are used up. Your saved balance returns when storage is back.', { credits: emergencyStatus(email), cost: amount });
+    entry.spent += amount; entry.charges.set(id, amount); emergency.set(email, entry);
+    return { charged: amount > 0, emergency: true, cost: amount, feature, id, credits: emergencyStatus(email) };
+  }
+
+  /** Writes what was spent from temporary credits onto the real balance. */
+  async function settleEmergency(state, config) {
+    const entry = emergency.get(state.email);
+    if (!entry) return;
+    applyWindow(state, config, now());
+    const bal = balanceOf(state, config), amount = Math.min(entry.spent, bal.remaining);
+    if (amount > 0) {
+      const fromAllowance = Math.min(amount, bal.allowanceRemaining), fromBonus = amount - fromAllowance, t = now(), iso = new Date(t).toISOString();
+      state.used += fromAllowance; state.bonus -= fromBonus;
+      state.windowSpent += amount; state.windowBonusSpent += fromBonus; state.lifetimeSpent += amount;
+      if (!state.resetAt) { state.windowStart = iso; state.resetAt = new Date(t + config.windowHours * 3600e3).toISOString(); }
+      pushLedger(state, { at: iso, type: 'spend', feature: 'utility', amount: -amount, note: 'Used while storage was unavailable' }, config);
+      await save(state);
+    }
+    emergency.delete(state.email);
+  }
+
   /** The account's current credits, with any due reset applied (and saved). */
   async function status(email, { exempt = false, includeLedger = 20, admin = false } = {}) {
     const config = await getConfig();
     return withLock(email, async () => {
       const state = await load(email);
+      await settleEmergency(state, config);
       if (applyWindow(state, config, now())) await save(state);
       return view(state, config, { exempt, includeLedger, admin });
     });
@@ -257,6 +303,7 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
     return withLock(email, async () => {
       const t = now(), iso = new Date(t).toISOString();
       const state = await load(email);
+      await settleEmergency(state, config);
       const changed = applyWindow(state, config, t);
       pruneRequests(state, t);
       const prior = state.requests[id];
@@ -289,6 +336,11 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
   /** Gives back the credits of a reservation whose request failed. Safe to call twice. */
   async function refund(email, reservation, reason = 'Request failed, credits returned.') {
     if (!reservation?.charged) return null;
+    if (reservation.emergency) {
+      const entry = emergency.get(email);
+      if (entry?.charges.get(reservation.id)) { entry.spent -= entry.charges.get(reservation.id); entry.charges.set(reservation.id, 0); }
+      return emergencyStatus(email);
+    }
     /* Joins the queue at once (config is read inside), so a retry sent after this response can never overtake the refund. */
     return withLock(email, async () => {
       const config = await getConfig();
@@ -397,5 +449,5 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
     });
   }
 
-  return { ready, getConfig, saveConfig, status, reserve, refund, hasPurchase, purchase, adminChange, peek, settleOnClose, withLock, chatCost: body => getConfig().then(c => chatCost(body, c)) };
+  return { emergencyStatus, emergencyReserve, ready, getConfig, saveConfig, status, reserve, refund, hasPurchase, purchase, adminChange, peek, settleOnClose, withLock, chatCost: body => getConfig().then(c => chatCost(body, c)) };
 }

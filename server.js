@@ -217,6 +217,11 @@ async function creditExempt(user, config) {
   }
   return (config.exemptAdmins && hit.admin) || (config.exemptPremium && hit.premium);
 }
+/* When the account cannot be read: administrators and members last seen as members stay unlimited. */
+function exemptWithoutStorage(user) {
+  const email = normEmail(user.email), hit = creditPlanCache.get(email);
+  return ADMIN_EMAILS.has(email) || (user.pwAdmin === true && email === PASSWORD_ADMIN_EMAIL) || Boolean(hit?.premium || hit?.admin);
+}
 /* ================= Rewards (rewards.js) =================
    Points and streaks are earned only here, on the server, when a real AI answer has been delivered. The free-year
    reward uses the same premium record that the admin "grant premium" route writes, so credits, plan display and
@@ -290,8 +295,13 @@ async function chargeCredits(req, res, user, { feature, cost, requestId = '', de
     if (error instanceof CreditError) { json(res, error.status, { code: error.code, error: error.message, ...error.extra }); return null; }
     console.error('[credits] could not check credits:', error?.message || error);
     if (CREDITS_FAIL_OPEN) return { charged: false, exempt: true };
-    json(res, 503, { code: 'credits_unavailable', error: 'Your credits could not be checked right now, so nothing was charged. Please try again in a moment.' });
-    return null;
+    if (exemptWithoutStorage(user)) return { charged: false, exempt: true };
+    try { reservation = credits.emergencyReserve(normEmail(user.email), { feature, cost, requestId }); }
+    catch (refused) {
+      if (!(refused instanceof CreditError)) throw refused;
+      json(res, refused.status, { code: refused.code, error: refused.message, ...refused.extra });
+      return null;
+    }
   }
   const header = creditHeader(reservation);
   if (header && !res.headersSent) res.setHeader('X-Viora-Credits', header);
@@ -2974,7 +2984,9 @@ http.createServer(async (req, res) => {
         return json(res, 200, { ...view, catalog: FEATURE_CATALOG.map(({ id, label, group, hint }) => ({ id, label, group, hint })) });
       } catch (error) {
         console.error('[credits] status failed:', error?.message || error);
-        return json(res, 503, { error: 'Your credits could not be read right now.' });
+        const view = exemptWithoutStorage(user) ? { enabled: true, unlimited: true } : credits.emergencyStatus(normEmail(user.email));
+        res.setHeader('Cache-Control', 'no-store');
+        return json(res, 200, { ...view, catalog: FEATURE_CATALOG.map(({ id, label, group, hint }) => ({ id, label, group, hint })) });
       }
     }
 

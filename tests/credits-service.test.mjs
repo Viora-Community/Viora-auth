@@ -203,3 +203,24 @@ test('the ledger and request memory stay bounded', async () => {
   assert.equal(raw.ledger.length, 250); assert.ok(Object.keys(raw.requests).length <= 400);
   assert.equal((await svc.status(EMAIL)).used, 600, 'the balance stays exact when old ledger entries roll off');
 });
+
+test('temporary credits work while storage is down and are charged when it returns', async () => {
+  const { createCreditService } = await import('../credits.js');
+  const files = new Map();
+  let down = true;
+  const service = createCreditService({
+    env: {}, getJson: async k => { if (down) throw new Error('B2 GET 503'); return files.has(k) ? JSON.parse(files.get(k)) : null; },
+    putJson: async (k, v) => { files.set(k, JSON.stringify(v)); }
+  });
+  const email = 'a@example.test';
+  assert.equal(service.emergencyStatus(email).remaining, 50);
+  service.emergencyReserve(email, { feature: 'flash', cost: 20 });
+  const failed = service.emergencyReserve(email, { feature: 'flash', cost: 10 });
+  await service.refund(email, failed);
+  assert.equal(service.emergencyStatus(email).remaining, 30);
+  assert.throws(() => service.emergencyReserve(email, { feature: 'flash', cost: 31 }), /used up/);
+  down = false;
+  const after = await service.status(email);
+  assert.equal(after.total - after.remaining, 20);
+  assert.equal((await service.status(email)).remaining, after.remaining, 'charged only once');
+});
