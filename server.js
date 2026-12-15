@@ -2,7 +2,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary, purgeFallbackCopy } from './b2.js';
-import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInfo, putObject, getObject, deleteObject, listObjectVersions, deleteObjectVersion } from './b2.js';
+import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInfo, putObject, getObject, deleteObject, listObjectVersions, deleteObjectVersion, createTemporaryJson, isTemporaryAccount } from './b2.js';
 import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
 import { buildResearchContext, searchWeb } from './web-search.js';
@@ -1040,6 +1040,15 @@ async function handleRecover(req, res) {
     return json(res, 200, { ok: true, remaining: left.length });
   });
 }
+/* Reads for sign-up. `unknown` means the primary is down and the secondary cannot say whether the file exists, so
+   only a temporary account may be created (see b2.js). Administrator emails are never created that way. */
+async function readForSignup(key, email, signingUp) {
+  try { return { value: await getJson(key), unknown: false }; }
+  catch (error) {
+    if (!signingUp || error?.code !== 'PRIMARY_UNKNOWN' || ADMIN_EMAILS.has(email)) throw error;
+    return { value: null, unknown: true };
+  }
+}
 async function handlePasswordAuth(req, res, mode) {
   const origin = req.headers.origin;
   if (SITE && origin && origin !== SITE) return json(res, 403, { error: 'Sign in from the Viora website.' });
@@ -1055,9 +1064,9 @@ async function handlePasswordAuth(req, res, mode) {
   if (passwordAttempts.size > 5000) for (const [k, v] of passwordAttempts) if (!v.some(at => now - at < 15 * 60e3)) passwordAttempts.delete(k);
   const key = userKey(email), stamp = new Date().toISOString();
   try {
-    const old = await getJson(key);
+    const { value: old, unknown } = await readForSignup(key, email, mode === 'signup');
     const deletionDigest = crypto.createHash('sha256').update(email).digest('hex');
-    const tombstone = await getJson(`deleted/${deletionDigest}.json`);
+    const { value: tombstone } = await readForSignup(`deleted/${deletionDigest}.json`, email, mode === 'signup');
     const returning = !!tombstone; // a deleted account signing up again never earns a referral twice
     if (tombstone) {
       if (mode !== 'signup' || tombstone.deletionComplete !== true) return json(res, 409, { error: 'This account was deleted. Complete a fresh sign-up after deletion has finished.' });
@@ -1073,9 +1082,10 @@ async function handlePasswordAuth(req, res, mode) {
         createdAt: stamp, accountId: crypto.randomUUID(), signedUpVia: 'signup', onboarded: false, answers: null, email, name, picture: '', provider: 'password', emailVerified: false,
         passwordHash: await hashPassword(password), termsAcceptedAt: stamp, lastLoginAt: stamp, logins: 1
       };
-      await putJson(key, rec);
+      if (!unknown) await putJson(key, rec);
+      else if (!await createTemporaryJson(key, rec)) return json(res, 409, { error: 'An account with this email already exists. Sign in instead.' });
       await writeAdminAudit(email, 'signup_password', email, 'success');
-      if (!returning) await rewardReferral(email, body.ref);
+      if (!returning && !unknown) await rewardReferral(email, body.ref);
       return json(res, 200, { token: sign({ email, name, picture: '', accountId: rec.accountId, at: Date.now(), exp: Date.now() + 30 * 864e5 }), email, name, picture: '' });
     }
     if (typeof password !== 'string' || !password || password.length > PASSWORD_MAX) return json(res, 400, { error: 'Enter your password.' });
@@ -1763,14 +1773,16 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
   try {
     const key = userKey(user.email), now = new Date().toISOString();
     const digest = crypto.createHash('sha256').update(normEmail(user.email)).digest('hex');
-    const tombstone = await getJson(`deleted/${digest}.json`);
+    const signingUp = requireSignupConsent && mode === 'signup';
+    const email = normEmail(user.email);
+    const { value: tombstone } = await readForSignup(`deleted/${digest}.json`, email, signingUp);
     if (tombstone) {
       if (!(requireSignupConsent && mode === 'signup')) return { authError: 'account_deleted' };
       if (tombstone.deletionComplete !== true) return { authError: 'account_deletion_incomplete' };
       await clearCompletedDeletionForSignup(user.email);
     }
     return await withAccountLock(key, async () => {
-    const old = await getJson(key);
+    const { value: old, unknown } = await readForSignup(key, email, signingUp);
     // Website sign-in may discover account state only after Google has verified
     // ownership of this email. A new profile requires an explicit sign-up choice.
     if (requireSignupConsent && accountFlowDecision({ exists: !!old, mode }) === 'signup-required') return { authError: 'account_not_found' };
@@ -1797,8 +1809,9 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
       ...(requireSignupConsent && mode === 'signup' && termsAccepted ? { termsAcceptedAt: old?.termsAcceptedAt || now } : {}),
       lastLoginAt: now, logins: ((old && old.logins) || 0) + 1
     };
-    await putJson(key, rec);
-    if (!old && !tombstone && mode === 'signup') await rewardReferral(user.email, ref);
+    if (!unknown) await putJson(key, rec);
+    else if (!await createTemporaryJson(key, rec)) return { authError: 'storage_unavailable' };
+    if (!old && !unknown && !tombstone && mode === 'signup') await rewardReferral(user.email, ref);
     return rec;
     });
   } catch (e) {
@@ -2817,7 +2830,12 @@ http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') { res.writeHead(204, cors()); return res.end(); }
     if (await siteControl.handlePublic(req, res, u, { ip: proxiedIp(req) })) return;
-    if (u.pathname === '/api/community' || u.pathname.startsWith('/api/community/')) return await community.handle(req, res, u);
+    if (u.pathname === '/api/community' || u.pathname.startsWith('/api/community/')) {
+      /* Community messages are filed by email, which a temporary (outage) sign-up has not been checked against. */
+      const caller = await userOf(req);
+      if (caller && isTemporaryAccount(caller.email)) return json(res, 503, { error: 'Community opens for new accounts once storage is fully back.' });
+      return await community.handle(req, res, u);
+    }
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
     if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks') || u.pathname.startsWith('/api/documents/')) return await handleDeepResearch(req, res, u);

@@ -323,6 +323,9 @@ export function createBackupClient(prefix, env = process.env) {
    - Before the primary's daily Class B cap is reached (90% by default), reads are spared: the server's own copy
      is used at any age, and files saved or read from then on are also backed up to the secondary and read there.
    - A write is reported successful only if at least one account stored it. If both fail, it throws.
+   - Sign-up still works when the primary cannot even say whether the email is taken: the account is created on
+     the secondary as a temporary one (marker op 'create'). When the primary answers again, it is copied over only
+     if the primary has no account (or deletion record) for that email. Otherwise it and its files are dropped.
    Keys under backups/ and _viora-storage-test/ never use the secondary. Turn it off with B2_FAILOVER_ENABLED=false.
    Existing files need one copy to the secondary (Admin → Copy existing data) before an outage. */
 const MARKERS = '_viora-failover/pending/';
@@ -350,9 +353,13 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const enabled = independent && secondaryOn && !switchedOff;
 
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
-  const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
+  const pending = new Map();      // key -> { op: 'put' | 'create' | 'delete', at } : newest copy is only on the secondary
+  /* Accounts signed up while the primary could not say whether they already existed. Rebuilt from 'create' markers. */
+  const provisionalKeys = () => [...pending].filter(([, item]) => item.op === 'create').map(([key]) => key);
+  const hashOf = key => (/^users\/([a-f0-9]{64})\.json$/.exec(key) || [])[1] || '';
+  const isProvisionalFile = key => provisionalKeys().some(user => key.includes(hashOf(user)));
   const deleteRetry = new Set();  // keys deleted on the primary whose older standby copy still needs deleting
-  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0, backedUp: 0, backupFailed: 0 };
+  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, resynced: 0, unchangedSkipped: 0, backedUp: 0, backupFailed: 0, signupsDiscarded: 0 };
   let markersLoaded = false;
   /* Recent saves that reached the fallback, newest first. Kept in memory only, so a restart clears it.
      It is part of status(), so an operator can see whether the secondary is really saving. */
@@ -424,8 +431,12 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   async function saveMarker(key, op) {
     pending.set(key, { op, at: new Date(now()).toISOString() });
-    try { await secondary.raw('PUT', markerKey(key), JSON.stringify({ key, op, at: pending.get(key).at }), null, 'application/json'); }
-    catch { log.error('[b2-failover] could not store the resync marker; it is kept in memory'); }
+    try {
+      const r = await secondary.raw('PUT', markerKey(key), JSON.stringify({ key, op, at: pending.get(key).at }), null, 'application/json');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    }
+    catch { log.error('[b2-failover] could not store the resync marker; it is kept in memory'); return false; }
+    return true;
   }
   async function clearMarker(key) {
     pending.delete(key);
@@ -442,11 +453,71 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
         const page = await secondary.list(MARKERS, token);
         for (const mk of page.keys) {
           const stored = await secondary.get(mk).catch(() => null);
-          try { const m = JSON.parse(stored.body.toString('utf8')); if (m?.key && !pending.has(m.key)) pending.set(m.key, { op: m.op === 'delete' ? 'delete' : 'put', at: m.at }); } catch {}
+          try { const m = JSON.parse(stored.body.toString('utf8')); if (m?.key && !pending.has(m.key)) pending.set(m.key, { op: ['delete', 'create'].includes(m.op) ? m.op : 'put', at: m.at }); } catch {}
         }
         token = page.truncated ? page.nextToken : '';
       } while (token);
     } catch (error) { markersLoaded = false; log.error('[b2-failover] could not read resync markers: ' + (error?.message || 'error')); }
+  }
+
+  /* Decides what happens to a temporary account, once the primary can answer. Returns true when it is decided. */
+  const settling = new Map();
+  function settle(userKey) {
+    let run = settling.get(userKey);
+    if (!run) {
+      run = decide(userKey).finally(() => settling.delete(userKey));
+      settling.set(userKey, run);
+    }
+    return run;
+  }
+  async function decide(userKey) {
+    const item = pending.get(userKey);
+    if (item?.op !== 'create') return true;
+    const hash = hashOf(userKey);
+    let taken = false;
+    for (const key of [userKey, 'deleted/' + hash + '.json']) {
+      let r;
+      try { r = await primarySend('GET', key); }
+      catch { markPrimaryDown('network error'); return false; }
+      const refused = await primaryRefused(r);
+      await r.arrayBuffer().catch(() => {});
+      if (r.ok) taken = true;
+      else if (refused || r.status !== 404) { markPrimaryDown('HTTP ' + r.status); return false; } // still no answer
+    }
+    if (pending.get(userKey) !== item) return false;
+    if (taken) {
+      /* The email was already registered. Nothing saved by the temporary account may reach the real one. */
+      for (const key of [...pending.keys()].filter(key => key.includes(hash))) {
+        lastSaved.delete(key);
+        changed(key);
+        copies.delete(key);
+        const r = await onStandby(key, () => secondary.raw('DELETE', key));
+        if (!r.ok && r.status !== 404) throw new Error('secondary DELETE ' + r.status);
+        if (key !== userKey) await clearMarker(key);
+      }
+      await clearMarker(userKey);
+      counters.signupsDiscarded += 1;
+      log.error('[b2-failover] dropped a temporary sign-up: the primary already has an account or deletion record for that email');
+      return true;
+    }
+    const src = await secondary.raw('GET', userKey);
+    if (!src.ok) throw new Error('secondary HTTP ' + src.status);
+    const body = Buffer.from(await src.arrayBuffer());
+    if (pending.get(userKey) !== item) return false;
+    const w = await primarySend('PUT', userKey, body, null, 'application/json');
+    if (!w.ok) throw new Error('primary HTTP ' + w.status);
+    if (pending.get(userKey) !== item) return false;
+    await clearMarker(userKey);
+    counters.resynced += 1;
+    return true;
+  }
+  /** Before a temporary account's file is used on a primary that is back, settle whose it is. */
+  async function settleFor(key) {
+    if (!enabled || primaryDown()) return;
+    for (const userKey of provisionalKeys().filter(user => key.includes(hashOf(user)))) {
+      try { await settle(userKey); }
+      catch (error) { log.error('[b2-failover] could not settle a temporary sign-up (' + (error?.message || 'error') + ')'); }
+    }
   }
 
   /* Keys whose secondary copy is the same as the primary's, so reading it there is safe. Held in memory. */
@@ -559,6 +630,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
 
   async function readStored(key) {
     await loadMarkers();
+    await settleFor(key);
     // The newest version is only on the secondary: read it there first.
     if (enabled && pending.has(key)) {
       if (pending.get(key).op === 'delete') return { response: new Response(null, { status: 404 }), from: 'secondary' };
@@ -568,6 +640,8 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       await r.arrayBuffer().catch(() => {});
       throw new Error('B2 GET 503 (the newest version is on the secondary, which cannot be read)');
     }
+    /* A temporary account's files stay off the primary, which may hold someone else's under the same email. */
+    if (enabled && isProvisionalFile(key)) return { response: new Response(null, { status: 404 }), from: 'secondary' };
     if (enabled && mirrored.has(key) && (sparing() || primaryDown())) {
       const backup = await secondary.raw('GET', key).catch(() => null);
       if (backup?.ok) { counters.servedBySecondary += 1; return { response: backup, from: 'secondary' }; }
@@ -583,7 +657,9 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
          different Backblaze cap (Class C) from reading (Class B), so ask the primary whether the name exists. */
       let exists;
       try { exists = (await primaryList(key, '')).keys.includes(key); }
-      catch { throw new Error('B2 GET 503 (the primary is unavailable; cannot tell whether this file exists)'); }
+      catch {
+        throw Object.assign(new Error('B2 GET 503 (the primary is unavailable; cannot tell whether this file exists)'), { code: 'PRIMARY_UNKNOWN' });
+      }
       if (!exists) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
     }
     /* An old standby copy may be stale or deleted on the primary. Only a file written during
@@ -595,6 +671,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   async function put(key, body, contentType) {
     await syncUsage();
     await loadMarkers();
+    await settleFor(key);
     const hash = sha256(body), last = lastSaved.get(key);
     if (last && last.hash === hash && now() - last.at < SAME_SAVE_MS && !pending.has(key)) {
       counters.unchangedSkipped += 1;
@@ -604,7 +681,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     changed(key);
     mirrored.delete(key);
     const version = changes.get(key);
-    const first = await tryPrimary('PUT', key, body, contentType);
+    const first = isProvisionalFile(key) ? { failover: 'temporary account' } : await tryPrimary('PUT', key, body, contentType);
     if (first.response) {
       if (!first.response.ok) return { response: first.response };
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
@@ -624,10 +701,29 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     }
     counters.writesOnlyOnSecondary += 1;
     recordSave(saveEntry(key, 'put', true, 'fallback-only', Date.now() - started));
-    await saveMarker(key, 'put');
+    await saveMarker(key, pending.get(key)?.op === 'create' ? 'create' : 'put'); // stays temporary until settled
     changed(key);
     keepCopy(key, body, contentType);
     return { response: r, stored: 'secondary' };
+  }
+
+  /** Creates a temporary account on the secondary only. Call only after a read failed with PRIMARY_UNKNOWN. */
+  async function createTemporary(key, body, contentType) {
+    if (!enabled || !hashOf(key)) throw new Error('B2 PUT 503');
+    await loadMarkers();
+    return onStandby(key, async () => {
+      if (pending.has(key)) return false;
+      const started = Date.now();
+      /* The marker goes first: without it a restart would forget that this account is temporary. */
+      if (!await saveMarker(key, 'create')) { pending.delete(key); throw new Error('B2 PUT 503 (the secondary could not be written)'); }
+      const r = await secondary.raw('PUT', key, body, null, contentType);
+      if (!r.ok) { await clearMarker(key); throw new Error('B2 PUT ' + r.status + ' (primary and secondary both failed)'); }
+      counters.writesOnlyOnSecondary += 1;
+      recordSave(saveEntry(key, 'put', true, 'fallback-only', Date.now() - started));
+      changed(key);
+      keepCopy(key, body, contentType);
+      return true;
+    });
   }
 
   async function del(key) {
@@ -641,7 +737,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     lastSaved.delete(key);
     copies.delete(key);
     mirrored.delete(key);
-    const first = await tryPrimary('DELETE', key);
+    const first = isProvisionalFile(key) ? { failover: 'temporary account' } : await tryPrimary('DELETE', key);
     if (first.response) {
       if (!first.response.ok && first.response.status !== 404) return { response: first.response };
       if (pending.has(key)) await clearMarker(key);
@@ -667,7 +763,13 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     for (const key of [...deleteRetry]) await clearStandby(key);
     if (primaryDown()) return { skipped: true };
     const result = { copiedToPrimary: 0, failed: 0 };
+    /* Temporary accounts are settled first; their other files wait until that is done. */
+    for (const key of provisionalKeys()) {
+      try { if (await settle(key)) result.copiedToPrimary += 1; else result.failed += 1; }
+      catch (error) { result.failed += 1; log.error('[b2-failover] could not settle a temporary sign-up (' + (error?.message || 'error') + ')'); }
+    }
     for (const [key, item] of [...pending]) {
+      if (isProvisionalFile(key)) continue;
       try {
         /* A newer save can arrive while this one is being copied. Its marker is a new object, so never
            write over it, and never clear it. */
@@ -797,7 +899,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (pending.has(key)) await clearMarker(key);
   }
 
-  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { mirrored.delete(key); lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
+  return { purge, get, put, del, createTemporary, isTemporary: key => pending.get(key)?.op === 'create', resync, startResync, seedSecondary, status, forget: key => { mirrored.delete(key); lastSaved.delete(key); changed(key); copies.delete(key); }, isEnabled: () => enabled };
 }
 
 let failover = null;
@@ -831,6 +933,12 @@ export async function putJson(key, obj) {
   const { response: r } = await getFailover().put(key, JSON.stringify(obj), 'application/json');
   if (!r.ok) throw new Error(`B2 PUT ${r.status}`);
 }
+
+export async function createTemporaryJson(key, obj) {
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  return getFailover().createTemporary(key, JSON.stringify(obj), 'application/json');
+}
+export const isTemporaryAccount = email => getFailover().isTemporary(userKey(email));
 
 /** Store a bounded binary object using the same private bucket and server-side key. */
 export async function putObject(key, body, contentType = 'application/octet-stream') {

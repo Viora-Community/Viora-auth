@@ -73,7 +73,13 @@ test('new sign-ups and log-ins work during a cap, while stale standby copies are
   // 4. An existing account is never signed up again, even when listing is capped too.
   const again = await call('/api/auth/signup', { email: 'before@example.test', password: 'another long password 2', name: 'Again', terms: true });
   assert.ok(again.status >= 400, JSON.stringify(again.data));
+
+  // 5. The primary is completely down (no reads, no listing): sign-up still works, on the secondary only.
   primary.state.listCapped = true;
   const blind = await call('/api/auth/signup', { email: 'other@example.test', password: pw, name: 'Other', terms: true });
-  assert.ok(blind.status >= 400, 'no new record when the server cannot tell whether one exists');
+  assert.ok(blind.status < 300, JSON.stringify(blind.data));
+  const login3 = await call('/api/auth/login', { email: 'other@example.test', password: pw });
+  assert.equal(login3.status, 200, JSON.stringify(login3.data));
+  const twice = await call('/api/auth/signup', { email: 'other@example.test', password: 'another long password 2', name: 'Twice', terms: true });
+  assert.equal(twice.status, 409, JSON.stringify(twice.data));
 });
