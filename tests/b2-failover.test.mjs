@@ -260,3 +260,28 @@ test('copy-back does not upload while the primary still refuses reads', async ()
   assert.equal(uploads, 0);
   assert.equal(fo.status().waitingToCopyBackToPrimary, 1);
 });
+
+test('an unreadable secondary never makes an older primary version the answer', async () => {
+  const { p, s, fo, tick } = setup();
+  await fo.put('users/a.json', 'old', 'text/plain');
+  p.fail(503); await fo.put('users/a.json', 'new', 'text/plain'); p.fail(0); tick(61_000);
+  s.fail(403);
+  const got = await fo.get('users/a.json');
+  assert.equal(await text(got.response), 'new');
+});
+
+test('a save made while copy-back is running is kept', async () => {
+  const { p, fo, tick } = setup();
+  p.fail(503); await fo.put('users/a.json', 'v1', 'text/plain'); p.fail(0); tick(61_000);
+  const send = p.send.bind(p);
+  let once = true;
+  p.send = async (method, ...rest) => {
+    if (method === 'PUT' && once) { once = false; p.send = send; p.fail(503); await fo.put('users/a.json', 'v2', 'text/plain'); p.fail(0); }
+    return send(method, ...rest);
+  };
+  await fo.resync(); tick(61_000);
+  assert.equal(await text((await fo.get('users/a.json')).response), 'v2');
+  assert.equal(fo.status().waitingToCopyBackToPrimary, 1);
+  await fo.resync();
+  assert.equal(p.objects.get('users/a.json').body.toString(), 'v2');
+});

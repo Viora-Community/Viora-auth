@@ -383,7 +383,8 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   const secondaryFlag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
   const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
   const independent = !secondary.missing.length && !(secondary.sameAsPrimary?.());
-  const enabled = independent && (secondaryOn || secondary.requireSeed) && (flag ? /^(1|true|yes|on)$/i.test(flag) : true);
+  const switchedOff = Boolean(flag) && !/^(1|true|yes|on)$/i.test(flag);
+  const enabled = independent && (secondaryOn || secondary.requireSeed) && !switchedOff;
 
   let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
   const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
@@ -496,6 +497,8 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       return { response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' };
     }
     const { response } = result;
+    const copy = !response.ok && !switchedOff && copies.get(key); // without a fallback the refusal arrives as a response
+    if (copy && await primaryRefused(response)) return { response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' };
     if (response.status === 404) copies.delete(key);
     else if (response.ok && !skipFallback(key)) keepCopy(key, Buffer.from(await response.clone().arrayBuffer()), response.headers.get('content-type'));
     return result;
@@ -508,6 +511,9 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       if (pending.get(key).op === 'delete') return { response: new Response(null, { status: 404 }), from: 'secondary' };
       const r = await secondary.raw('GET', key);
       if (r.ok || r.status === 404) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
+      /* The primary only has an older version, so failing is safer than answering with it. */
+      await r.arrayBuffer().catch(() => {});
+      throw new Error('B2 GET 503 (the newest version is on the secondary, which cannot be read)');
     }
     const first = await tryPrimary('GET', key);
     if (first.response) return { response: first.response, from: 'primary' };
@@ -590,6 +596,10 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     const result = { copiedToPrimary: 0, failed: 0 };
     for (const [key, item] of [...pending]) {
       try {
+        /* A newer save can arrive while this one is being copied. Its marker is a new object, so never
+           write over it, and never clear it. */
+        const replaced = () => pending.get(key) !== item;
+        if (replaced()) continue;
         if (item.op === 'delete') {
           const r = await primarySend('DELETE', key);
           if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
@@ -604,12 +614,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
           const probe = await primarySend('GET', key);
           if (failoverStatus(probe.status)) throw new Error('HTTP ' + probe.status);
           await probe.arrayBuffer().catch(() => {});
+          if (replaced()) continue;
           const w = await primarySend('PUT', key, body, null, type);
           if (!w.ok) throw new Error('primary HTTP ' + w.status);
           const check = await primarySend('GET', key);
           const back = check.ok ? Buffer.from(await check.arrayBuffer()) : null;
           if (!back || sha256(back) !== sha256(body)) throw new Error('verification mismatch');
         }
+        if (replaced()) continue;
         await clearMarker(key);
         counters.resynced += 1; result.copiedToPrimary += 1;
       } catch (error) {
