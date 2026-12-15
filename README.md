@@ -311,6 +311,17 @@ Per-user connected apps that Viora can use from chat. GitHub is the first fully 
 
 `BASE_URL`, `SITE_URL`, `TOKEN_SECRET` and Backblaze storage must already be set (they are used by the rest of Viora).
 
+### Sherlock (username search)
+
+`plugins/catalog/sherlock.js` lets Viora check which websites have a profile under a username, using the separate **sherlock-website** service ([Viora-Community/Osint-](https://github.com/Viora-Community/Osint-)). Unlike GitHub it has no sign-in: it is shown as connected for everyone (`auth: none`, `alwaysOn` in the API), needs no `PLUGIN_ENCRYPTION_KEY`, and can be switched off in `/admin/plugins` like any plugin. Actions (both read-only): `search_username` (starts a search and waits up to about 80 seconds) and `get_search_results` (keeps waiting for a search that was still running). Calls go server to server; the browser never contacts the Sherlock service.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `SHERLOCK_URL` | no | Address of the Sherlock service. Default `https://sherlock-website.onrender.com`. |
+| `SHERLOCK_API_KEY` | recommended | Shared secret, the same value as `VIORA_API_KEY` on the Sherlock service. With it, each Viora user is sent to Sherlock as a pseudonymous id (never an email) and gets their own search allowance there. Without it all Viora users share one allowance (5 searches per 10 minutes), because they all arrive from this server's address. |
+
+The Sherlock service sleeps on Render's free plan, so the first search after a quiet period can take about a minute longer.
+
 ### GitHub App setup (github.com → Settings → Developer settings → GitHub Apps → New)
 
 - **Callback URL:** `<BASE_URL>/api/plugins/github/callback`. Tick **Request user authorization (OAuth) during installation**. Leave **Expire user authorization tokens** on (default). Webhooks: off. Setup URL: none.

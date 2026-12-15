@@ -25,6 +25,7 @@ import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionService } from './motion.js';
 import { createPluginService } from './plugins/service.js';
 import githubPlugin from './plugins/catalog/github.js';
+import sherlockPlugin from './plugins/catalog/sherlock.js';
 import { runPluginAgent, selectPlugins, pluginChain, buildPrompt as pluginPrompt } from './plugins/agent.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
@@ -2650,7 +2651,7 @@ const motion = createMotionService({
 
 /* ---------- Plugins (see plugins/service.js): per-user connected apps, executed on the server ---------- */
 const plugins = createPluginService({
-  catalog: [githubPlugin], getJson, putJson, deleteObject, listKeys, ready: b2Ready, sign, unsign, secret: TOKEN_SECRET,
+  catalog: [githubPlugin, sherlockPlugin], getJson, putJson, deleteObject, listKeys, ready: b2Ready, sign, unsign, secret: TOKEN_SECRET,
   baseUrl: BASE, siteUrl: SITE
 });
 for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { plugins.flush().finally(() => process.exit(0)); });
