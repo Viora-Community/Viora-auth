@@ -29,6 +29,8 @@ export function createPluginService({
     if (problems.length) { log.error?.(`[plugins] skipped invalid plugin "${mod?.id}": ${problems.join('; ')}`); continue; }
     modules.set(mod.id, mod);
   }
+  /** A plugin with no sign-in (auth "none") needs no stored connection or encryption key: it is on for everybody. */
+  const alwaysOn = mod => mod?.auth?.type === 'none' && mod.availability !== 'planned';
   const redirectUri = id => `${baseUrl}/api/plugins/${id}/callback`;
   const uidOf = email => crypto.createHmac('sha256', secret).update('plugins:' + String(email || '').trim().toLowerCase()).digest('hex').slice(0, 40);
   const connKey = (uid, id) => `plugins/connections/${uid}/${id}.json`;
@@ -105,7 +107,7 @@ export function createPluginService({
   }
   const view = ({ mod, override, custom }, extra = {}) => publicDefinition({
     ...mod, name: cleanText(override.name, 60) || mod.name, description: cleanText(override.description, 600) || mod.description, category: override.category || mod.category
-  }, { enabled: override.enabled !== false, featured: !!override.featured, removed: !!override.removed, custom, configured: mod.availability === 'planned' ? false : mod.oauth?.configured ? mod.oauth.configured(env) : true, ...extra });
+  }, { alwaysOn: alwaysOn(mod), enabled: override.enabled !== false, featured: !!override.featured, removed: !!override.removed, custom, configured: mod.availability === 'planned' ? false : mod.oauth?.configured ? mod.oauth.configured(env) : true, ...extra });
 
   async function findPlugin(id) {
     const { items } = await definitions({ includeRemoved: true });
@@ -154,7 +156,7 @@ export function createPluginService({
   function contextFor(uid, mod) {
     let last = '';
     return {
-      env, fetch: fetchImpl,
+      env, fetch: fetchImpl, uid,
       token: async () => (last = (await credentialsFor(uid, mod)).accessToken),
       refresh: async () => { try { return last = (await credentialsFor(uid, mod, { staleToken: last })).accessToken; } catch (error) { if (error instanceof PluginError) throw error; return null; } }
     };
@@ -197,10 +199,12 @@ export function createPluginService({
       const clean = checked.value;
       target = clean.owner && clean.repo ? `${clean.owner}/${clean.repo}` : '';
       if (rateLimited(`${uid}:${mod.id}:${action.risk}`, action.risk === 'write' ? 10 : 40)) throw new PluginError('rate_limited', 'Too many plugin requests. Wait a minute and try again.', 429);
-      if (!ready() || !vault.configured) throw new PluginError('plugins_unavailable', 'Plugins are not set up on this server yet.', 503);
-      const rec = await readConnection(uid, mod.id);
-      if (!rec) return { ok: false, notConnected: { pluginId: mod.id, name: mod.name }, error: { code: 'not_connected', message: `${mod.name} is not connected. Connect it first.` }, status: 409 };
-      if (rec.status === 'needs_reconnect') return { ok: false, notConnected: { pluginId: mod.id, name: mod.name, reconnect: true }, error: { code: 'reauthorization_required', message: `${mod.name} needs to be reconnected.` }, status: 401 };
+      if (!alwaysOn(mod)) {
+        if (!ready() || !vault.configured) throw new PluginError('plugins_unavailable', 'Plugins are not set up on this server yet.', 503);
+        const rec = await readConnection(uid, mod.id);
+        if (!rec) return { ok: false, notConnected: { pluginId: mod.id, name: mod.name }, error: { code: 'not_connected', message: `${mod.name} is not connected. Connect it first.` }, status: 409 };
+        if (rec.status === 'needs_reconnect') return { ok: false, notConnected: { pluginId: mod.id, name: mod.name, reconnect: true }, error: { code: 'reauthorization_required', message: `${mod.name} needs to be reconnected.` }, status: 401 };
+      }
       if (action.risk === 'write' && !confirmed) {
         action.check?.(clean);
         await action.precheck?.(contextFor(uid, mod), clean);
@@ -293,7 +297,7 @@ export function createPluginService({
   async function catalogFor(user) {
     const uid = uidOf(user.email);
     const [{ items, categories }, mine, stats] = await Promise.all([definitions(), connectedIds(uid), loadStats()]);
-    const plugins = items.filter(x => x.override.enabled !== false || mine.includes(x.mod.id)).map(x => view(x, { connected: mine.includes(x.mod.id), installs: stats.byPlugin[x.mod.id]?.connected || 0 }));
+    const plugins = items.filter(x => x.override.enabled !== false || mine.includes(x.mod.id)).map(x => view(x, { connected: mine.includes(x.mod.id) || alwaysOn(x.mod), installs: stats.byPlugin[x.mod.id]?.connected || 0 }));
     const popular = [...plugins].filter(p => p.availability === 'available' && p.installs > 0).sort((a, b) => b.installs - a.installs).slice(0, 4).map(p => p.id);
     return { plugins, categories, featured: plugins.filter(p => p.featured).map(p => p.id), popular, ready: ready() && vault.configured };
   }
@@ -301,11 +305,12 @@ export function createPluginService({
     const found = await findPlugin(pluginId);
     if (!found || found.override.removed) throw new PluginError('unknown_plugin', 'That plugin does not exist.', 404);
     const uid = uidOf(user.email);
-    return view(found, { connected: (await connectedIds(uid)).includes(pluginId), installs: (await loadStats()).byPlugin[pluginId]?.connected || 0 });
+    return view(found, { connected: alwaysOn(found.mod) || (await connectedIds(uid)).includes(pluginId), installs: (await loadStats()).byPlugin[pluginId]?.connected || 0 });
   }
   async function statusFor(user, pluginId) {
     const found = await findPlugin(pluginId), mod = found?.mod;
     if (!mod) throw new PluginError('unknown_plugin', 'That plugin does not exist.', 404);
+    if (alwaysOn(mod)) return { connected: true, alwaysOn: true };
     const uid = uidOf(user.email);
     const rec = await readConnection(uid, pluginId);
     const base = publicConnection(rec);
@@ -315,10 +320,10 @@ export function createPluginService({
   }
   /** Which plugins the chat may use for this person right now. */
   async function chatPlugins(user) {
-    if (!ready() || !vault.configured) return [];
+    const usable = ready() && vault.configured; // apps that need a stored connection need storage and the encryption key
     const { items } = await definitions();
-    const mine = await connectedIds(uidOf(user.email));
-    return items.filter(x => x.mod.availability === 'available' && x.override.enabled !== false).map(x => ({ mod: x.mod, name: cleanText(x.override.name, 60) || x.mod.name, connected: mine.includes(x.mod.id) }));
+    const mine = usable ? await connectedIds(uidOf(user.email)) : [];
+    return items.filter(x => x.mod.availability === 'available' && x.override.enabled !== false && (usable || alwaysOn(x.mod))).map(x => ({ mod: x.mod, name: cleanText(x.override.name, 60) || x.mod.name, connected: mine.includes(x.mod.id) || alwaysOn(x.mod) }));
   }
 
   /* ---------- HTTP: people ---------- */
