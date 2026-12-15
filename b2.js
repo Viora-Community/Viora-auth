@@ -402,6 +402,17 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (lastSaved.size > 5000) lastSaved.delete(lastSaved.keys().next().value);
   };
 
+  /* The last content this server itself read or saved. Used only when neither account can answer a read,
+     so credits and points keep working through an outage. Held in memory: a restart clears it. */
+  const copies = new Map(); // key -> { body, type }
+  const COPY_MAX_BYTES = 256 * 1024, COPY_MAX_FILES = 1000;
+  const keepCopy = (key, body, type) => {
+    copies.delete(key);
+    if (skipFallback(key) || Buffer.byteLength(body) > COPY_MAX_BYTES) return;
+    copies.set(key, { body: Buffer.from(body), type: type || 'application/octet-stream' });
+    if (copies.size > COPY_MAX_FILES) copies.delete(copies.keys().next().value);
+  };
+
   const primaryDown = () => now() < primaryDownUntil;
   const markPrimaryDown = reason => {
     counters.primaryFailures += 1;
@@ -470,6 +481,20 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   }
 
   async function get(key) {
+    let result;
+    try { result = await readStored(key); }
+    catch (error) {
+      const copy = copies.get(key);
+      if (!copy) throw error;
+      return { response: new Response(copy.body, { status: 200, headers: { 'content-type': copy.type } }), from: 'memory' };
+    }
+    const { response } = result;
+    if (response.status === 404) copies.delete(key);
+    else if (response.ok && !skipFallback(key)) keepCopy(key, Buffer.from(await response.clone().arrayBuffer()), response.headers.get('content-type'));
+    return result;
+  }
+
+  async function readStored(key) {
     await loadMarkers();
     // The newest version is only on the secondary: read it there first.
     if (enabled && pending.has(key)) {
@@ -481,7 +506,15 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (first.response) return { response: first.response, from: 'primary' };
     if (skipFallback(key)) throw new Error('B2 GET 503');
     const r = await secondary.raw('GET', key);
-    if (r.status === 404) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
+    if (r.status === 404) {
+      /* Missing on the secondary does not mean missing: it only holds outage saves. Saying "no such file" for one
+         the primary has would start a blank record that is later copied over the real one. Listing is a
+         different Backblaze cap (Class C) from reading (Class B), so ask the primary whether the name exists. */
+      let exists;
+      try { exists = (await primaryList(key, '')).keys.includes(key); }
+      catch { throw new Error('B2 GET 503 (the primary is unavailable; cannot tell whether this file exists)'); }
+      if (!exists) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
+    }
     /* An old standby copy may be stale or deleted on the primary. Only a file written during
        this outage (with a pending marker) is safe to serve from the secondary. */
     await r.arrayBuffer().catch(() => {});
@@ -501,6 +534,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
       if (!first.response.ok) return { response: first.response };
       if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
       if (!skipFallback(key)) remember(key, hash);
+      keepCopy(key, body, contentType);
       return { response: first.response, stored: 'primary' };
     }
     if (skipFallback(key)) throw new Error('B2 PUT 503');
@@ -513,12 +547,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     counters.writesOnlyOnSecondary += 1;
     recordSave(saveEntry(key, 'put', true, 'fallback-only', Date.now() - started));
     await saveMarker(key, 'put');
+    keepCopy(key, body, contentType);
     return { response: r, stored: 'secondary' };
   }
 
   async function del(key) {
     await loadMarkers();
     lastSaved.delete(key);
+    copies.delete(key);
     const first = await tryPrimary('DELETE', key);
     if (first.response) {
       if (!first.response.ok && first.response.status !== 404) return { response: first.response };
@@ -654,13 +690,14 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
   async function purge(key) {
     if (!enabled || skipFallback(key)) return;
     lastSaved.delete(key);
+    copies.delete(key);
     const r = await secondary.raw('DELETE', key);
     if (!r.ok && r.status !== 404) throw new Error('fallback DELETE ' + r.status);
     deleteRetry.delete(key);
     if (pending.has(key)) await clearMarker(key);
   }
 
-  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => lastSaved.delete(key), isEnabled: () => enabled };
+  return { purge, get, put, del, resync, startResync, seedSecondary, status, forget: key => { lastSaved.delete(key); copies.delete(key); }, isEnabled: () => enabled };
 }
 
 /** Which account takes over when the primary refuses. The secondary Backblaze account comes first;

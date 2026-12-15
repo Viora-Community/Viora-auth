@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 /** Fake S3 bucket server with an outage switch (e.g. 403 for a reached download cap). */
 async function bucket() {
   const objects = new Map();
-  const state = { down: 0 };
+  const state = { down: 0, listCapped: false };
   const server = http.createServer(async (req, res) => {
-    if (state.down) { req.resume(); res.writeHead(state.down); return res.end('<Error><Code>AccessDenied</Code><Message>Cannot download file, download cap exceeded</Message></Error>'); }
+    /* A download (Class B) cap leaves listing (Class C) working. */
+    if (state.down && (state.listCapped || !req.url.includes('list-type=2'))) { req.resume(); res.writeHead(state.down); return res.end('<Error><Code>AccessDenied</Code><Message>Cannot download file, download cap exceeded</Message></Error>'); }
     const url = new URL(req.url, 'http://localhost');
     if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
       const prefix = url.searchParams.get('prefix') || '';
@@ -53,11 +54,12 @@ test('new sign-ups and log-ins work during a cap, while stale standby copies are
   // Simulate the one-off Admin → Storage → Copy existing data step before an outage.
   for (const [key, value] of primary.objects) secondary.objects.set(key, value);
 
-  // 2. Primary hits its cap: the older standby copy is stale, so it is not served.
+  // 2. Primary hits its cap: the server uses its own latest copy of the account, never the standby one.
   primary.state.down = 403;
   const login = await call('/api/auth/login', { email: 'before@example.test', password: pw });
-  assert.notEqual(login.status, 200, 'a stale standby account must not open a session');
-  assert.ok(!login.data.token, 'no session token from stale data');
+  assert.equal(login.status, 200, JSON.stringify(login.data));
+  const bad = await call('/api/auth/login', { email: 'before@example.test', password: 'wrong password here' });
+  assert.notEqual(bad.status, 200, 'the remembered copy still checks the password');
 
   // 3. A new sign-up during the outage lands on the secondary, and that user can log in.
   const during = await call('/api/auth/signup', { email: 'during@example.test', password: pw, name: 'During', terms: true });
@@ -67,4 +69,11 @@ test('new sign-ups and log-ins work during a cap, while stale standby copies are
   const wrong = await call('/api/auth/login', { email: 'during@example.test', password: 'wrong password here' });
   assert.notEqual(wrong.status, 200, 'wrong passwords are still rejected during failover');
   assert.ok([...secondary.objects.keys()].some(k => k.startsWith('_viora-failover/pending/')), 'remembered for copy-back');
+
+  // 4. An existing account is never signed up again, even when listing is capped too.
+  const again = await call('/api/auth/signup', { email: 'before@example.test', password: 'another long password 2', name: 'Again', terms: true });
+  assert.ok(again.status >= 400, JSON.stringify(again.data));
+  primary.state.listCapped = true;
+  const blind = await call('/api/auth/signup', { email: 'other@example.test', password: pw, name: 'Other', terms: true });
+  assert.ok(blind.status >= 400, 'no new record when the server cannot tell whether one exists');
 });

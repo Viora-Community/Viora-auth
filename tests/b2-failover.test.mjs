@@ -54,7 +54,9 @@ test('older standby copies are not served when the primary is capped or down', a
     copyToSecondary(p, s, 'users/a.json'); // the one-off existing-data copy
     await fo.put('users/a.json', '{"v":2}', 'application/json'); // newer primary value
     p.fail(failure);
-    await assert.rejects(() => fo.get('users/a.json'), /not written during the outage/, 'failure ' + failure);
+    const own = await fo.get('users/a.json'); // the server's own latest copy, never the older standby one
+    assert.equal(own.from, 'memory');
+    assert.equal(await text(own.response), '{"v":2}');
     assert.equal(fo.status().activeForReads, 'secondary');
   }
 });
@@ -205,4 +207,32 @@ test('copying existing data only adds missing objects and never overwrites the s
   assert.equal(s.objects.get('users/old.json').body.toString(), '{"old":1}');
   assert.equal(s.objects.get('users/both.json').body.toString(), '{"secondary":1}', 'existing secondary copy untouched');
   assert.ok(!s.objects.has('backups/v1/data/x'));
+});
+
+test('a file the server already read stays readable when neither account can serve it', async () => {
+  const stored = new Map([['users/a.json', '{"points":5}']]);
+  let down = false;
+  const f = createFailover({
+    env: {}, log: { error() {}, log() {} },
+    primaryList: async () => { throw new Error('cap'); },
+    primarySend: async (method, key) => down ? new Response('', { status: 403 }) : new Response(stored.get(key) ?? '', { status: stored.has(key) ? 200 : 404 }),
+    secondary: { missing: [], raw: async () => new Response(null, { status: 404 }), list: async () => ({ keys: [], truncated: false }), deleteMarker: async () => {} }
+  });
+  assert.equal(await (await f.get('users/a.json')).response.text(), '{"points":5}');
+  down = true;
+  const copy = await f.get('users/a.json');
+  assert.equal(copy.from, 'memory');
+  assert.equal(await copy.response.text(), '{"points":5}');
+});
+
+test('a file that only the primary has is never reported missing, so no blank record replaces it', async () => {
+  const none = async () => new Response(null, { status: 404 });
+  const make = primaryList => createFailover({
+    env: {}, log: { error() {}, log() {} }, primaryList,
+    primarySend: async () => new Response('', { status: 403 }),
+    secondary: { missing: [], raw: none, list: async () => ({ keys: [], truncated: false }) }
+  });
+  await assert.rejects(() => make(async () => ({ keys: ['users/a.json'] })).get('users/a.json'), /503/);
+  await assert.rejects(() => make(async () => { throw new Error('cap'); }).get('users/a.json'), /cannot tell/);
+  assert.equal((await make(async () => ({ keys: [] })).get('users/new.json')).response.status, 404);
 });
