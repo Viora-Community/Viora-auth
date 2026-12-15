@@ -236,3 +236,27 @@ test('a file that only the primary has is never reported missing, so no blank re
   await assert.rejects(() => make(async () => { throw new Error('cap'); }).get('users/a.json'), /cannot tell/);
   assert.equal((await make(async () => ({ keys: [] })).get('users/new.json')).response.status, 404);
 });
+
+test('a missing bucket or dead key on the primary also switches to the secondary', async () => {
+  for (const [code, status] of [['NoSuchBucket', 404], ['InvalidAccessKeyId', 400]]) {
+    const { s } = setup();
+    const broken = async () => new Response('<Error><Code>' + code + '</Code></Error>', { status });
+    const f = createFailover({ env: {}, log: { error() {}, log() {} }, primarySend: broken, primaryList: async () => { throw new Error(code); },
+      secondary: { missing: [], raw: (...a) => s.send(...a), list: async () => ({ keys: [] }) } });
+    await assert.rejects(() => f.get('users/a.json'), /503/, code + ' must not look like a missing file');
+    assert.equal((await f.put('users/b.json', '{}', 'application/json')).stored, 'secondary', code);
+  }
+});
+
+test('copy-back does not upload while the primary still refuses reads', async () => {
+  const { p, fo, tick } = setup();
+  p.fail(503);
+  await fo.put('users/a.json', '{"v":1}', 'application/json');
+  p.fail(0); tick(61_000);
+  let uploads = 0;
+  const send = p.send.bind(p);
+  p.send = async (method, ...rest) => { if (method === 'PUT') uploads += 1; return method === 'GET' ? new Response('', { status: 403 }) : send(method, ...rest); };
+  await fo.resync();
+  assert.equal(uploads, 0);
+  assert.equal(fo.status().waitingToCopyBackToPrimary, 1);
+});

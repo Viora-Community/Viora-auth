@@ -368,6 +368,13 @@ const MARKERS = '_viora-failover/pending/';
 const PRIMARY_DOWN_MS = 60000;
 const SAME_SAVE_MS = 10 * 60000; // short, so a change made outside this server is not hidden for long
 const failoverStatus = status => status === 401 || status === 403 || RETRY_STATUS.has(status);
+/* A missing bucket or a dead key is the primary not working too, although neither answers with a status above. */
+const BROKEN_PRIMARY = /<Code>\s*(NoSuchBucket|InvalidAccessKeyId|ExpiredToken|AuthorizationHeaderMalformed)\s*<\/Code>/i;
+async function primaryRefused(response) {
+  if (failoverStatus(response.status)) return true;
+  if (response.status !== 400 && response.status !== 404) return false;
+  return BROKEN_PRIMARY.test(await response.clone().text().catch(() => ''));
+}
 const skipFallback = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
 const markerKey = key => MARKERS + sha256(key) + '.json';
 
@@ -427,7 +434,7 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
     if (enabled && primaryDown()) return { failover: 'primary marked down' };
     try {
       const response = await primarySend(method, key, body, null, contentType);
-      if (enabled && failoverStatus(response.status)) {
+      if (enabled && await primaryRefused(response)) {
         await response.arrayBuffer().catch(() => {});
         markPrimaryDown('HTTP ' + response.status);
         return { failover: 'HTTP ' + response.status };
@@ -592,6 +599,11 @@ export function createFailover({ env = process.env, primarySend, primaryList = a
           if (!src.ok) throw new Error('secondary HTTP ' + src.status);
           const body = Buffer.from(await src.arrayBuffer());
           const type = src.headers.get('content-type') || 'application/octet-stream';
+          /* Writing still works while reads are capped, so check reading first: otherwise every retry
+             uploads the file again and then fails to verify it. */
+          const probe = await primarySend('GET', key);
+          if (failoverStatus(probe.status)) throw new Error('HTTP ' + probe.status);
+          await probe.arrayBuffer().catch(() => {});
           const w = await primarySend('PUT', key, body, null, type);
           if (!w.ok) throw new Error('primary HTTP ' + w.status);
           const check = await primarySend('GET', key);
