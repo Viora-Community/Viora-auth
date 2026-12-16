@@ -616,6 +616,7 @@ export function createCommunityService(deps) {
     const index = await readIndex();
     const meta = index.communities.find(x => x.id === c.id);
     if (meta) { meta.memberCount = Object.keys(c.members).length; await saveIndex(index); }
+    emit(Object.keys(c.members), 'community', { communityId: c.id });
   }
   async function joinCommunity(me, id, code = '') {
     const c = await getCommunity(id);
@@ -1809,6 +1810,7 @@ export function createCommunityService(deps) {
           const index = await readIndex(); const meta = index.communities.find(x => x.id === id);
           if (meta) { meta.memberCount = Object.keys(c.members).length; await saveIndex(index); }
           emit([me.id], 'community-leave', { communityId: id });
+          emit(Object.keys(c.members), 'community', { communityId: id });
           return json(res, 200, { ok: true });
         }
         if (method === 'PATCH' && parts.length === 2) {
