@@ -821,6 +821,7 @@ const GUIDE = `How to work with GitHub well:
 - Before you say a change is safe or ready, call diff_analysis on the branch or pull request. Report its real totals and the risky paths it lists. Say plainly that a shortened patch, a binary file or an unread file was not reviewed.
 - You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it. When a result has "pull_request_url", give that link; when it has "pull_request_error", say the commit was saved and the pull request was not opened, and why.
 - If an edit does not match, read the file again at the line the error points to and retry with the exact text.
+- Write your last message as a short report: the outcome in one sentence, then what you found or changed (bullets with file names), what you could not check, the pull request link, and a Sources list of the real links from results.
 - To review a pull request, use summarize_pull_request or diff_analysis, then point out real problems with the file name; say if a diff was shortened.`;
 
 /** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */
