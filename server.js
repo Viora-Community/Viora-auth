@@ -6,6 +6,7 @@ import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInf
 import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
 import { buildResearchContext, searchWeb } from './web-search.js';
+import { createStarterService, generateFollowUps } from './suggestions.js';
 import { findLinks, readLinks } from './linked-pages.js';
 import { createSseCompletionTracker, peekForContent, replayStream } from './stream-completion.js';
 import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, keepsWording, tidyRewrite, validateHumanizeOutput } from './humanize-control.js';
@@ -2828,6 +2829,9 @@ async function handleDeepResearch(req, res, u) {
   } catch (error) { return fail(error); }
 }
 
+const starterService = createStarterService({ search: (query, mode) => searchWeb(query, mode), complete: (messages, options) => flashComplete(messages, options), log: (...args) => console.warn('[starters]', ...args) });
+if (process.env.NODE_ENV !== 'test') starterService.start();
+
 http.createServer(async (req, res) => {
   const u = new URL(req.url, BASE);
   try {
@@ -2996,6 +3000,29 @@ http.createServer(async (req, res) => {
     }
 
     // This account's credits: balance, allowance, reset time, costs and recent usage. Read-only: nothing here can change a balance.
+    // Starter prompts for an empty chat (rebuilt every five hours) and follow-up questions written for one conversation.
+    if (u.pathname === '/api/starters') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      if (req.method !== 'GET') return json(res, 405, { error: 'Starters can only be read here.' });
+      if (limited('starters:' + normEmail(user.email), 30)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      try {
+        const set = await starterService.get();
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        return json(res, 200, set);
+      } catch { return json(res, 200, { prompts: [], source: 'unavailable' }); }
+    }
+    if (u.pathname === '/api/followups') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
+      if (limited('followups:' + normEmail(user.email), 40)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      let body; try { body = await readBody(req, 60000); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+      const followups = await generateFollowUps({ messages: body.messages, complete: (messages, options) => flashComplete(messages, options) });
+      res.setHeader('Cache-Control', 'no-store');
+      return json(res, 200, { followups });
+    }
+
     if (u.pathname === '/api/credits') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
