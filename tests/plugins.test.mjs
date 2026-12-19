@@ -643,3 +643,20 @@ test('review-style questions keep the stronger models', async () => {
   const say = (...t) => t.map(content => ({ role: 'user', content }));
   assert.deepEqual(pluginChain(say('Is there any errors in my Repo: Viora-website'), ['big'], ['fast']), ['big']);
 });
+
+test('chat agent: the sentence before a tool block is streamed as a live progress line, and the prompt asks for a report', async () => {
+  const { runPluginAgent, progressNote, buildPrompt } = await import('../plugins/agent.js');
+  const githubPlugin = (await import('../plugins/catalog/github.js')).default;
+  assert.equal(progressNote('Reading the workflow files.\n```viora-plugin\n{}\n```'), 'Reading the workflow files.');
+  assert.equal(progressNote('```viora-plugin\n{}\n```'), '');
+  assert.equal(progressNote('**Now** `checking` <think>x</think>\n```viora-plugin\n{}\n```'), 'Now checking');
+  assert.ok(progressNote('x'.repeat(500) + '\n```viora-plugin\n{}\n```').length <= 200);
+  const events = [];
+  const replies = ['Looking up the repository.\n```viora-plugin\n{"plugin":"github","action":"get_repository","input":{"owner":"a","repo":"b"}}\n```', 'Done.'];
+  await runPluginAgent({ service: { execute: async () => ({ ok: true, data: { full_name: 'a/b' } }) }, user: {}, plugins: [{ mod: githubPlugin, name: 'GitHub', connected: true }], messages: [{ role: 'user', content: 'show a/b on github' }], emit: e => events.push(e.viora_plugin_call), callModel: async () => replies.shift() });
+  assert.deepEqual(events.map(e => e.status), ['note', 'ok']);
+  assert.equal(events[0].text, 'Looking up the repository.');
+  const prompt = buildPrompt([{ mod: githubPlugin, name: 'GitHub' }]);
+  assert.match(prompt, /ONE short sentence/);
+  assert.match(prompt, /Sources:" list/);
+});
