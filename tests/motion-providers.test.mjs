@@ -204,12 +204,35 @@ test('cancelling stops the remote job too, so it is not billed after the user ga
   const cancel = h.calls.find(c => c.url.endsWith('/cancel')); assert.ok(cancel, 'the provider was told to stop'); assert.equal(cancel.method, 'PUT'); assert.equal(cancel.headers.Authorization, 'Key ' + FAL);
 });
 
-test('default: NVIDIA only. Backup providers stay off unless MOTION_PROVIDERS lists them, even when their keys are set', async () => {
-  const h = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? res(503) : null, falRoutes(), repRoutes()]);
-  assert.deepEqual(h.service.config().order, ['nvidia']); assert.deepEqual(h.service.config().configured, ['nvidia']);
+test('default order is NVIDIA, fal.ai, Replicate, and only providers with a key are used', async () => {
+  const h = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? res(404, 'not found') : null, falRoutes(), repRoutes()]);
+  assert.deepEqual(h.service.config().order, ['nvidia', 'fal', 'replicate']); assert.deepEqual(h.service.config().configured, ['nvidia', 'fal', 'replicate']);
+  const job = await h.run();
+  assert.equal(job.status, 'done', 'NVIDIA answering 404 no longer ends the job when a backup key is set');
+  assert.equal(job.provider.id, 'fal');
+  assert.deepEqual(job.attempts, [{ provider: 'nvidia', ok: false, code: 'provider_unavailable' }, { provider: 'fal', ok: true }]);
+  assert.equal(h.calls.filter(c => c.url.includes('replicate.com')).length, 0, 'Replicate is only reached if fal.ai fails too');
+  const ok = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? nvOk() : null]);
+  assert.equal((await ok.run()).provider.id, 'nvidia', 'NVIDIA still goes first when it works');
+  assert.equal(ok.calls.length, 1);
+});
+
+test('with only an NVIDIA key nothing else is contacted, and a 404 is reported as the service being unavailable', async () => {
+  const logged = [];
+  const h = harness({ MOTION_PROVIDERS: '', FAL_KEY: '', REPLICATE_API_TOKEN: '' }, [rec => nvAt(rec) ? res(404, 'not found') : null, falRoutes(), repRoutes()]);
+  assert.deepEqual(h.service.config().configured, ['nvidia']);
+  const job = await h.run();
+  assert.equal(job.status, 'failed'); assert.equal(job.error.code, 'provider_unavailable');
+  assert.equal(h.calls.filter(c => !nvAt(c)).length, 0, 'no request ever goes to fal.ai or Replicate');
+  const h2 = harness({ MOTION_PROVIDERS: '', FAL_KEY: '', REPLICATE_API_TOKEN: '' }, [rec => nvAt(rec) ? res(404, 'not found') : null], { log: { error: (...a) => logged.push(a.join(' ')) } });
+  await h2.run();
+  assert.ok(logged.some(l => /FAL_KEY/.test(l)), 'the server log tells the operator how to get Motion working again');
+});
+
+test('MOTION_PROVIDERS=nvidia keeps NVIDIA only, even when backup keys are set', async () => {
+  const h = harness({ MOTION_PROVIDERS: 'nvidia' }, [rec => nvAt(rec) ? res(503) : null, falRoutes(), repRoutes()]);
+  assert.deepEqual(h.service.config().configured, ['nvidia']);
   const job = await h.run();
   assert.equal(job.status, 'failed', 'an NVIDIA failure is reported, not hidden behind another provider');
   assert.equal(h.calls.filter(c => !nvAt(c)).length, 0, 'no request ever goes to fal.ai or Replicate');
-  const ok = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? nvOk() : null]);
-  assert.equal((await ok.run()).provider.id, 'nvidia');
 });

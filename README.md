@@ -256,9 +256,9 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 
 ### Providers and optional fallback
 
-By default Motion uses **NVIDIA Cosmos3 Nano only**, with `NVIDIA_VIDEO_KEY` or else the `NVIDIA_API_KEY` already set on the server. fal.ai (Wan) and Replicate (Wan 2.5) are backups that stay off unless you list them in `MOTION_PROVIDERS` (for example `nvidia,fal,replicate`). Listed providers are tried in order and a provider is used only if its key is set.
+By default Motion tries **NVIDIA Cosmos3 Nano first** (`NVIDIA_VIDEO_KEY`, else the `NVIDIA_API_KEY` already set on the server), then **fal.ai** (Wan), then **Replicate** (Wan 2.5). A provider is used only if its key is set, so a server with just an NVIDIA key behaves as before.
 
-If `MOTION_PROVIDERS` is set on Render to anything else, clear it or set it to `nvidia`.
+NVIDIA's hosted Cosmos3 route currently answers 404 for many accounts. The simplest fix is to add `FAL_KEY` on Render: fal.ai's `fal-ai/wan-i2v` then makes the video whenever NVIDIA does not (about $0.20 per 480p video at fal.ai's published price; check fal.ai for the current rate). Set `MOTION_PROVIDERS=nvidia` to go back to NVIDIA only, or `fal` to skip NVIDIA entirely.
 
 | Provider | Key (never sent to the browser) | Model / endpoint overrides |
 | --- | --- | --- |
@@ -266,7 +266,7 @@ If `MOTION_PROVIDERS` is set on Render to anything else, clear it or set it to `
 | fal.ai | `FAL_VIDEO_KEY`, else `FAL_KEY` | `FAL_VIDEO_MODEL` (default `fal-ai/wan-i2v`; must accept the Wan input fields `prompt`, `image_url`, `resolution`, `aspect_ratio`, `num_frames`), `FAL_VIDEO_BASE` |
 | Replicate | `REPLICATE_VIDEO_KEY`, else `REPLICATE_API_TOKEN` | `REPLICATE_VIDEO_MODEL` (default `wan-video/wan-2.5-i2v`; must take `image`, `prompt`, `duration`, `resolution`), `REPLICATE_API_BASE` |
 
-- `MOTION_PROVIDERS`: comma-separated order. Unset means `nvidia` only. For example `nvidia,fal,replicate` adds backups, or `fal,replicate` leaves NVIDIA out. Unknown names are ignored.
+- `MOTION_PROVIDERS`: comma-separated order. Unset means `nvidia,fal,replicate` (providers without a key are skipped). For example `nvidia` is NVIDIA only, or `fal,replicate` leaves NVIDIA out. Unknown names are ignored.
 - A job moves to the next provider when the current one fails for a provider-side reason: bad or revoked key, no credit, endpoint missing, busy (429), server error, unreadable result, or taking longer than `MOTION_PROVIDER_TIMEOUT_MS` (default 480000, 8 minutes; the last provider gets all the time left of `MOTION_TIMEOUT_MS`). The unfinished remote job is cancelled so it is not billed.
 - **A safety refusal never falls through.** If a provider's screening declines the image or prompt, the job stops there; it is not shopped around to a different provider.
 - A provider that just failed is tried last for `MOTION_PROVIDER_COOLDOWN_MS` (default 120000) so the next videos do not wait on it again. Nothing is ever skipped entirely: if every provider is cooling down they are all still tried.
@@ -279,7 +279,7 @@ If `MOTION_PROVIDERS` is set on Render to anything else, clear it or set it to `
 - Credits: the cost is the "Viora Motion" feature in Admin → Credits (default 5), charged like other features; administrators and premium are exempt, and credits are returned if a video fails.
 - `MOTION_DISABLED`: set to `1` to switch the feature off.
 - `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_PROMPT_PER_MINUTE` (15).
-- If NVIDIA's Cosmos3 route answers 404, check `NVIDIA_VIDEO_URL` and confirm the NVIDIA account has Public API Endpoints access enabled. NVIDIA's model playground can work even when API endpoint access is unavailable.
+- If NVIDIA's Cosmos3 route answers 404, check `NVIDIA_VIDEO_URL` and confirm the NVIDIA account has Public API Endpoints access enabled. NVIDIA's model playground can work even when API endpoint access is unavailable, and many accounts report the hosted route as 404 with no fix from NVIDIA, so set `FAL_KEY` as a backup. The server log says so when it happens.
 
 The hosted routes could not be verified live while building this, so test one generation per provider after setting its key (set `MOTION_PROVIDERS` to a single provider to test it alone).
 
