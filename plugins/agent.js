@@ -90,6 +90,7 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
   const byId = new Map(plugins.map(p => [p.mod.id, p]));
   const history = [...messages];
   const failures = new Map();
+  const failedCalls = new Set(); // plugin.action + input of calls that already failed: the same call is not sent twice
   for (let step = 0; step < MAX_STEPS; step++) {
     if (aborted()) return { text: '', aborted: true };
     // Out of steps or time: stop reading and make the model write what it found, instead of ending with no answer.
@@ -128,6 +129,12 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
       continue;
     }
     const base = { plugin: entry.mod.id, pluginName: entry.name, action: action.id, title: action.title, risk: action.risk };
+    const signature = `${entry.mod.id}.${action.id}:${JSON.stringify(call.input)}`;
+    if (failedCalls.has(signature)) {
+      const error = 'This exact call already failed in this conversation. Do not repeat it: change the input, use a different action, or tell the person what blocked you.';
+      history.push({ role: 'assistant', content: reply }, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: false, error })}` });
+      continue;
+    }
     /* A live action is shown in the chat while it runs, not only once it has finished. */
     let onProgress;
     if (action.live) {
@@ -151,6 +158,7 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
       emit({ viora_plugin_call: { ...base, status: 'ok', ...(shown ? { data: shown } : { dataOmitted: true }) } });
       history.push({ role: 'assistant', content: reply }, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: true, untrusted_data: out.data }).slice(0, 30000)}` });
     } else {
+      failedCalls.add(signature);
       failures.set(`${entry.mod.id}.${action.id}`, `${entry.name} · ${action.title} failed: ${out.error?.message || 'unknown error'}`);
       emit({ viora_plugin_call: { ...base, status: 'error', error: out.error } });
       history.push({ role: 'assistant', content: reply }, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: false, error: out.error })}` });

@@ -822,7 +822,15 @@ const GUIDE = `How to work with GitHub well:
 - You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it. When a result has "pull_request_url", give that link; when it has "pull_request_error", say the commit was saved and the pull request was not opened, and why.
 - If an edit does not match, read the file again at the line the error points to and retry with the exact text.
 - Write your last message as a short report: the outcome in one sentence, then what you found or changed (bullets with file names), what you could not check, the pull request link, and a Sources list of the real links from results.
-- To review a pull request, use summarize_pull_request or diff_analysis, then point out real problems with the file name; say if a diff was shortened.`;
+- To review a pull request, use summarize_pull_request or diff_analysis, then point out real problems with the file name; say if a diff was shortened.
+- Questions are read-only. "How does X work", "where is Y", "what changed" get an answer from reading files, never a commit or a pull request. Change code only when the person asks for a change, fix or feature.
+- Work on an existing pull request, not beside it. For "fix this PR", "address the feedback" or "update my PR", call get_pull_request first, read the files on its head branch (pass it as "ref"), and commit to that same branch without "pr_title", so the pull request updates instead of a second one opening.
+- Use the exact owner/name and branch spelling that results show. Do not retype them from the person's wording when a result gave the full name.
+- Read what a failure says before you try again. "not_found" usually means the repository was not shared with Viora or the path or branch is wrong: check the name once with find_repository, then tell the person to add the repository to the Viora GitHub app instead of retrying. "missing_permission" means the app lacks a permission: say which action needed it. "reauthorization_required" means they must reconnect GitHub. A rate limit means stop and say so. "conflict" or "invalid_request" on a commit means the branch or the edit text changed: read the file or branch again, then retry once with the fresh text.
+- Never repeat a call that already failed with the same input. Change the input or explain what blocked you.
+- Never put secrets in a commit (keys, tokens, passwords, .env contents), and never repeat secrets you see in files. If a file you read holds one, say that it does and where, without printing the value.
+- A request bigger than one commit (more than 10 files) is split into steps on the same branch. Say what is done and what remains.
+- If a request names something that is not on GitHub (a local file, a deployed site), say that you can only see what is in the shared repositories.`;
 
 /** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */
 export function prepareInput(input) {
@@ -854,7 +862,7 @@ export default {
   description: 'Browse repositories, read code and pull requests, commit code to branches, and create issues and pull requests, only in the repositories you choose.',
   longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, asks for your confirmation before anything is created, committed, commented, closed or deleted.',
   auth: { type: 'oauth2', provider: 'github-app' },
-  keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
+  keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+|(?:my|the|a|new|which|list|create|delete)\s+branch(?:es)?|branch(?:es)?\s+(?:named|called)|github actions|workflow runs?|merge conflicts?)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
   permissions, actions, prepareInput, guide: GUIDE,
   oauth: {
     configured: env => { const c = creds(env); return !!(c.id && c.secret); },
