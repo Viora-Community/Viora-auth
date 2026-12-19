@@ -233,6 +233,17 @@ const previewFiles = files => files.map(f => f.delete ? `=== ${f.path} (DELETE t
   ? `=== ${f.path} (whole file) ===\n${f.content}`
   : `=== ${f.path} ===\n` + f.edits.map(e => `${prefixed('- ', e.find)}\n${prefixed('+ ', e.replace)}`).join('\n\n')).join('\n\n');
 
+/** Says why an edit did not match, and where the nearest text is, so the model can fix "find" instead of guessing again. */
+function editMismatch(path, body, find, count) {
+  if (count > 1) return `An edit to ${path} matched ${count} places; "find" must occur exactly once. Add the lines around it to make it unique.`;
+  const first = find.split('\n').map(l => l.trim()).find(Boolean) || '';
+  const lines = body.split('\n');
+  const at = first ? lines.findIndex(l => l.includes(first)) : -1;
+  return at >= 0
+    ? `An edit to ${path} matched nowhere. Its first line does appear at line ${at + 1}, so the text after it differs (spaces, tabs or line breaks?). Read lines ${Math.max(1, at - 1)}-${at + 8} and copy them exactly.`
+    : `An edit to ${path} matched nowhere, and its first line is not in the file. Read the file again; do not edit from memory.`;
+}
+
 /** The new text of one file, worked out against the exact commit being built on. */
 async function nextContent(ctx, input, file, ref) {
   let current = null;
@@ -252,7 +263,7 @@ async function nextContent(ctx, input, file, ref) {
   for (const edit of file.edits) {
     const find = eol(edit.find), replace = eol(edit.replace);
     const parts = body.split(find);
-    if (parts.length !== 2) throw bad(`An edit to ${file.path} must match exactly one place; it matched ${parts.length - 1}. Read the file again.`);
+    if (parts.length !== 2) throw bad(editMismatch(file.path, body, find, parts.length - 1));
     body = parts.join(replace);
   }
   return body;
@@ -267,29 +278,70 @@ export const permissions = [
   { id: 'pull_requests', label: 'Pull requests (read and write)', description: 'Read and summarize pull requests, and open one when you confirm.', access: 'write' }
 ];
 
+/** Every repository the person shared with the Viora app, newest push first. Shared by list_repositories and find_repository. */
+async function installedRepos(ctx) {
+  const installs = await gh(ctx, '/user/installations', { query: { per_page: 100 }, what: 'list installations' });
+  const list = installs?.installations || [];
+  const { web } = urls(ctx.env);
+  if (!list.length) return { repos: [], needsInstall: { total: 0, repositories: [], matches: [], needs_install: true, install_url: creds(ctx.env).slug ? `${web}/apps/${creds(ctx.env).slug}/installations/new` : '', note: 'The Viora GitHub app is not installed on any account yet. Install it and choose which repositories to share.' } };
+  const repos = [];
+  for (const inst of list.slice(0, 10)) {
+    for (let page = 1; page <= 3; page++) {
+      const data = await gh(ctx, `/user/installations/${inst.id}/repositories`, { query: { per_page: 100, page }, what: 'list repositories' });
+      const batch = data?.repositories || [];
+      repos.push(...batch);
+      if (batch.length < 100) break;
+    }
+  }
+  repos.sort((a, b) => String(b.pushed_at || '').localeCompare(String(a.pushed_at || '')));
+  return { repos };
+}
+
+/** Best match first: 3 = the full name or the name matches exactly (ignoring case, dashes and underscores), 2 = starts with it, 1 = contains it. */
+export function rankRepositories(repos, query) {
+  const norm = v => String(v || '').toLowerCase().replace(/^https?:\/\/(?:www\.)?github\.com\//, '').replace(/\.git$|\/+$/g, '');
+  const squash = v => norm(v).replace(/[-_.\s]+/g, '');
+  const q = norm(query), qs = squash(query);
+  if (!qs) return [];
+  const scored = [];
+  repos.forEach((r, order) => {
+    const full = norm(r.full_name), name = norm(r.name || r.full_name.split('/')[1]), ns = squash(name);
+    const score = full === q || name === q || (ns === qs && !q.includes('/')) ? 3 : ns.startsWith(qs) ? 2 : ns.includes(qs) || squash(full).includes(qs) ? 1 : 0;
+    if (score) scored.push({ ...r, score, order });
+  });
+  const ranked = scored.sort((a, b) => b.score - a.score || a.order - b.order);
+  return q.includes('/') && ranked[0]?.score === 3 ? ranked.slice(0, 1) : ranked; // a full "owner/name" that exists is the only answer
+}
+
+/** Only a message that talks about repositories as a group ("my repos", "list repositories") asks for the list. */
+export const ASKED_FOR_LIST = /\b(?:repos|repositories)\b|\brepo list\b/i;
+
 export const actions = [
   {
-    id: 'list_repositories', title: 'List repositories', risk: 'read', description: 'List the repositories you shared with Viora (optionally filtered by a search text).',
+    id: 'list_repositories', title: 'List repositories', risk: 'read',
+    description: 'Show the person a list of the repositories they shared with Viora. Use ONLY when they ask to see or list their repositories. To find one repository, use find_repository; when the repository is already named, use it directly.',
+    askedFor: ASKED_FOR_LIST,
     input: { type: 'object', additionalProperties: false, properties: { query: text(100, 'Only repositories whose name or description contains this'), limit: limitProp(100, 30) } },
     output: { type: 'object', properties: { total: { type: 'integer' }, repositories: { type: 'array', items: repoOut }, needs_install: { type: 'boolean' }, install_url: { type: 'string' }, note: { type: 'string' } } },
     async execute(ctx, input) {
-      const installs = await gh(ctx, '/user/installations', { query: { per_page: 100 }, what: 'list installations' });
-      const list = installs?.installations || [];
-      const { web } = urls(ctx.env);
-      if (!list.length) return { total: 0, repositories: [], needs_install: true, install_url: creds(ctx.env).slug ? `${web}/apps/${creds(ctx.env).slug}/installations/new` : '', note: 'The Viora GitHub app is not installed on any account yet. Install it and choose which repositories to share.' };
-      const repos = [];
-      for (const inst of list.slice(0, 10)) {
-        for (let page = 1; page <= 3; page++) {
-          const data = await gh(ctx, `/user/installations/${inst.id}/repositories`, { query: { per_page: 100, page }, what: 'list repositories' });
-          const batch = data?.repositories || [];
-          repos.push(...batch);
-          if (batch.length < 100) break;
-        }
-      }
+      const found = await installedRepos(ctx);
+      if (found.needsInstall) return found.needsInstall;
       const q = String(input.query || '').toLowerCase();
-      const filtered = repos.filter(r => !q || `${r.full_name} ${r.description || ''}`.toLowerCase().includes(q));
-      filtered.sort((a, b) => String(b.pushed_at || '').localeCompare(String(a.pushed_at || '')));
+      const filtered = found.repos.filter(r => !q || `${r.full_name} ${r.description || ''}`.toLowerCase().includes(q));
       return { total: filtered.length, repositories: filtered.slice(0, input.limit).map(repoSummary) };
+    }
+  },
+  {
+    id: 'find_repository', title: 'Find a repository', risk: 'read',
+    description: 'Look up ONE repository by name when the owner is not known ("viora-website", "the auth repo"). Returns at most 5 matches, best first, and never the whole list. If "exact" is true, use that repository without asking.',
+    input: { type: 'object', additionalProperties: false, required: ['name'], properties: { name: { type: 'string', minLength: 2, maxLength: 100, description: 'The repository name or part of it; "owner/name" also works' } } },
+    output: { type: 'object', properties: { exact: { type: 'boolean' }, total: { type: 'integer' }, matches: { type: 'array', items: repoOut }, needs_install: { type: 'boolean' }, install_url: { type: 'string' }, note: { type: 'string' } } },
+    async execute(ctx, input) {
+      const found = await installedRepos(ctx);
+      if (found.needsInstall) return found.needsInstall;
+      const matches = rankRepositories(found.repos, input.name);
+      const top = matches.slice(0, 5).map(repoSummary);
+      return { exact: matches.length > 0 && matches[0].score === 3 && (matches.length === 1 || matches[1].score < 3), total: matches.length, matches: top, ...(matches.length ? {} : { note: `No shared repository matches "${clip(input.name, 60)}". Say so; do not list the person's other repositories.` }) };
     }
   },
   {
@@ -461,24 +513,26 @@ export const actions = [
   },
   {
     id: 'commit_files', title: 'Commit code', risk: 'write',
-    description: 'Write code: commit changes to a new or existing branch that is NOT the default branch, and open a pull request when "pr_title" is given. "files" is a list of {"path", "content"} for new or small files, or {"path", "edits":[{"find","replace"}]} to change part of an existing file (each "find" must be exact text that occurs once), or {"path", "delete":true} to remove a file.',
+    description: 'Write code: commit changes to a new or existing branch that is NOT the default branch, and open a pull request when "pr_title" is given ("pr_draft" opens it as a draft; "base" starts the branch from, and targets the pull request at, a branch other than the default). "files" is a list of {"path", "content"} for new or small files, or {"path", "edits":[{"find","replace"}]} to change part of an existing file (each "find" must be exact text that occurs once), or {"path", "delete":true} to remove a file.',
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'branch', 'message', 'files'], properties: { ...repoProps, branch: { type: 'string', pattern: BRANCH }, message: { type: 'string', minLength: 3, maxLength: 500 },
       files: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: { type: 'string', minLength: 1, maxLength: 300 }, content: { type: 'string', maxLength: MAX_CHANGE_CHARS }, delete: { type: 'boolean' },
         edits: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['find', 'replace'], properties: { find: { type: 'string', minLength: 1, maxLength: 20000 }, replace: { type: 'string', maxLength: 20000 } } } } } } },
-      pr_title: { type: 'string', minLength: 3, maxLength: 200 }, pr_body: text(8000) } },
+      pr_title: { type: 'string', minLength: 3, maxLength: 200 }, pr_body: text(8000), pr_draft: { type: 'boolean' }, base: { type: 'string', pattern: BRANCH, description: 'Branch to start from and open the pull request against; default branch if empty' } } },
     output: { type: 'object', properties: { branch: { type: 'string' }, commit: { type: 'string' }, files_changed: { type: 'integer' }, url: { type: 'string' }, pull_request_url: { type: 'string' }, pull_request_error: { type: 'string' } } },
     check: i => checkFiles(i.files),
-    summarize: i => `Commit to ${i.owner}/${i.repo} on branch ${i.branch}${i.pr_title ? ' and open a pull request' : ''}: ${i.files.map(f => f.delete ? `DELETE ${f.path}` : f.path).join(', ')}`,
+    summarize: i => `Commit to ${i.owner}/${i.repo} on branch ${i.branch}${i.pr_title ? `${i.pr_draft ? ' and open a draft pull request' : ' and open a pull request'}${i.base ? ` into ${i.base}` : ''}` : ''}: ${i.files.map(f => f.delete ? `DELETE ${f.path}` : f.path).join(', ')}`,
     preview: i => `${i.message}\n${i.pr_title ? `\nPull request: ${i.pr_title}\n${i.pr_body || ''}\n` : ''}\n${previewFiles(i.files)}`,
     async execute(ctx, input) {
       checkFiles(input.files);
       const base = repoPath(input), what = 'write code here';
       const { default_branch: main } = await gh(ctx, base, { what });
+      if (input.base && input.base === input.branch) throw bad('The branch and its base are the same branch. Choose a new branch name.');
       if (input.branch === main) throw bad(`Viora does not commit straight to ${main}. Use a new branch and open a pull request.`);
       const ref = input.branch.split('/').map(encodeURIComponent).join('/');
       let head = null;
       try { head = await gh(ctx, `${base}/git/ref/heads/${ref}`, { what }); } catch (error) { if (error.code !== 'not_found') throw error; }
-      const from = head || await gh(ctx, `${base}/git/ref/heads/${main.split('/').map(encodeURIComponent).join('/')}`, { what });
+      const target = input.base || main;
+      const from = head || await gh(ctx, `${base}/git/ref/heads/${target.split('/').map(encodeURIComponent).join('/')}`, { what });
       const parent = from.object.sha;
       const parentCommit = await gh(ctx, `${base}/git/commits/${parent}`, { what });
       const tree = [];
@@ -490,7 +544,7 @@ export const actions = [
       const out = { branch: input.branch, commit: String(commit.sha).slice(0, 7), files_changed: tree.length, url: commit.html_url };
       if (input.pr_title) {
         // The commit is already saved, so a pull request failure is reported beside it rather than as a failed commit.
-        try { out.pull_request_url = (await gh(ctx, `${base}/pulls`, { method: 'POST', body: { title: input.pr_title, body: input.pr_body, head: input.branch, base: main }, what: 'open pull requests here' })).html_url; }
+        try { out.pull_request_url = (await gh(ctx, `${base}/pulls`, { method: 'POST', body: { title: input.pr_title, body: input.pr_body, head: input.branch, base: target, draft: input.pr_draft === true }, what: 'open pull requests here' })).html_url; }
         catch (error) {
           // A follow-up commit to a branch that already has a pull request updates it; point at that one.
           const open = await gh(ctx, `${base}/pulls`, { query: { head: `${input.owner}:${input.branch}`, state: 'open' }, what: 'list pull requests' }).catch(() => null);
@@ -753,18 +807,19 @@ export const actions = [
 
 /** How to do good work with these actions. Added to the chat prompt only when GitHub is in play. */
 const GUIDE = `How to work with GitHub well:
-- Know the repository first. If the person gave no owner, call list_repositories and use the matching full name. Never guess an owner, path or branch.
+- Finding the repository. Use the one the person named, or the one already being worked on earlier in this chat; "owner/name" and github.com links name it in full. If only a name is given, call find_repository (it returns at most 5 matches, never the whole list); if "exact" is true, go ahead without asking. NEVER call list_repositories unless the person asks to see their repositories, and never to look around first. If find_repository finds nothing, say so. Never guess an owner, path or branch.
+- Do the work. When the person asks for a change, fix or feature, read the code and make the change. Do not ask which file or repository when one is named or already in use, and do not present a menu of options.
 - For a repository you have not read yet, call repository_overview: it gives the file counts, main languages, busy folders, manifests and test files without reading file contents. Do not list every folder by hand.
 - When the person reports a bug or names a visible label, call trace_project first. It searches the code and groups matches into UI, client handler, backend route, service, storage and tests. Read the files it returns, and say which layers it could not find.
 - Locate before reading: search_code for a name or visible text, find_files for a file name. If search finds nothing, try find_files; search covers only the default branch. Check "truncated" before saying there are no other matches.
 - Read before editing. Read every part of a file you will change (follow next_start_line, or use start_line/end_line). To see a feature end to end, read_files reads up to 5 files at once. To continue work on a branch, pass it as "ref".
 - Edit with small "edits": copy "find" exactly from what you read, including indentation, with just enough lines to occur once. Use "content" only for new or small files. Never replace code with "..." or "rest unchanged".
-- Make the smallest change that does what was asked, in the style of the surrounding code. Check other places that use what you changed.
-- One commit_files call per change, with all its files. Branch names like fix/login-button or feat/dark-mode. The message says what changed in one line.
-- Always give "pr_title" and "pr_body" for a new branch. The body says what changed, why, and how to check it. For follow-up changes, commit to the same branch so the pull request updates.
+- Make the smallest change that does what was asked, in the style of the surrounding code. Check other places that use what you changed, and update tests or docs that describe it.
+- One commit_files call per change, with all its files. Branch names like fix/login-button or feat/dark-mode. The message says what changed in one line. Changes always go on a branch and through a pull request, never straight to the default branch.
+- Always give "pr_title" and "pr_body" for a new branch. The body says what changed, why, and how to check it. For follow-up changes, commit to the same branch so the pull request updates. Use "pr_draft" when the person wants a draft or the work is unfinished.
 - Before you say a change is safe or ready, call diff_analysis on the branch or pull request. Report its real totals and the risky paths it lists. Say plainly that a shortened patch, a binary file or an unread file was not reviewed.
-- You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it.
-- If an edit does not match, read the file again and retry with the exact text.
+- You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it. When a result has "pull_request_url", give that link; when it has "pull_request_error", say the commit was saved and the pull request was not opened, and why.
+- If an edit does not match, read the file again at the line the error points to and retry with the exact text.
 - To review a pull request, use summarize_pull_request or diff_analysis, then point out real problems with the file name; say if a diff was shortened.`;
 
 /** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */

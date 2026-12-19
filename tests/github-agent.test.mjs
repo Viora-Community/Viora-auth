@@ -277,3 +277,91 @@ test('the working guide and the chat prompt name the new steps', () => {
   const prompt = buildPrompt([{ mod: githubPlugin, name: 'GitHub' }]);
   for (const part of ['repository_overview', 'diff_analysis', 'truncated']) assert.ok(prompt.includes(part), part);
 });
+
+import { rankRepositories, ASKED_FOR_LIST } from '../plugins/catalog/github.js';
+import { runPluginAgent } from '../plugins/agent.js';
+
+const installs = routes => [
+  [/^\/user\/installations\?/, { status: 200, body: { installations: [{ id: 1, account: { login: 'acme' } }] } }],
+  [/^\/user\/installations\/1\/repositories/, { status: 200, body: { repositories: routes } }],
+];
+const R = (name, pushed = '2026-01-01') => ({ full_name: `acme/${name}`, name, private: false, pushed_at: pushed, html_url: `https://gh.test/acme/${name}` });
+
+test('find_repository returns a few matches, best first, never the whole list', async () => {
+  const ctx = mockCtx(installs(['alpha', 'Viora-Website', 'Viora-auth', 'beta', 'gamma', 'delta', 'eps'].map(n => R(n))));
+  const out = await run(ctx, 'find_repository', { name: 'viora website' });
+  assert.equal(out.exact, true);
+  assert.equal(out.matches[0].full_name, 'acme/Viora-Website');
+  const many = await run(ctx, 'find_repository', { name: 'viora' });
+  assert.equal(many.exact, false);
+  assert.equal(many.total, 2);
+  assert.ok(many.matches.length <= 5);
+  const none = await run(ctx, 'find_repository', { name: 'nothing-like-it' });
+  assert.equal(none.total, 0);
+  assert.match(none.note, /do not list/i);
+});
+
+test('repository ranking: exact beats prefix beats contains, and ties keep newest push first', () => {
+  const repos = [R('site-old'), R('my-site'), R('site')].map((r, i) => ({ ...r, pushed_at: String(3 - i) }));
+  assert.deepEqual(rankRepositories(repos, 'site').map(r => r.name), ['site', 'site-old', 'my-site']);
+  assert.deepEqual(rankRepositories(repos, 'acme/site').map(r => r.name), ['site']);
+});
+
+test('only a message about repositories as a group asks for the list', () => {
+  for (const yes of ['show my github repos', 'List my repositories', 'which repositories do I have']) assert.match(yes, ASKED_FOR_LIST, yes);
+  for (const no of ['fix the login bug in viora-website', 'add dark mode to my repo', 'open a pull request for the auth fix']) assert.doesNotMatch(no, ASKED_FOR_LIST, no);
+});
+
+test('the agent refuses to list repositories nobody asked for and the model then goes straight to the repository', async () => {
+  const calls = [];
+  const service = { async execute(args) { calls.push(args.actionId); return { ok: true, data: { exact: true, matches: [{ full_name: 'acme/site' }] } }; } };
+  const replies = [
+    '```viora-plugin\n{"plugin":"github","action":"list_repositories","input":{}}\n```',
+    '```viora-plugin\n{"plugin":"github","action":"find_repository","input":{"name":"site"}}\n```',
+    'Found acme/site.'
+  ];
+  const seen = [], events = [];
+  const out = await runPluginAgent({ service, user: {}, plugins: [{ mod: githubPlugin, name: 'GitHub', connected: true }], messages: [{ role: 'user', content: 'fix the footer in site on github' }], callModel: async m => { seen.push(m.at(-1)?.content); return replies.shift(); }, emit: e => events.push(e) });
+  assert.deepEqual(calls, ['find_repository'], 'list_repositories never reached the service');
+  assert.match(seen[1], /did not ask for a list/);
+  assert.equal(events.filter(e => e.viora_plugin_call.action === 'list_repositories').length, 0, 'no repository list card is shown');
+  assert.match(out.text, /acme\/site/);
+});
+
+test('the chat prompt no longer uses a repository list as its example', () => {
+  const prompt = buildPrompt([{ mod: githubPlugin, name: 'GitHub' }]);
+  assert.doesNotMatch(prompt.split('Available plugins')[0], /list_repositories/);
+  assert.match(githubPlugin.guide, /find_repository/);
+  assert.match(githubPlugin.guide, /NEVER call list_repositories/);
+});
+
+test('an edit that does not match says where its first line is', async () => {
+  const file = Buffer.from('a\n  const x = 1;\nb\n').toString('base64');
+  const ctx = mockCtx([
+    [/\/contents\/app\.js/, { status: 200, body: { type: 'file', encoding: 'base64', content: file, size: 20 } }],
+    [/\/repos\/acme\/site$/, { status: 200, body: { default_branch: 'main' } }],
+    [/git\/ref\/heads\/fix%2Fx/, { status: 404, body: {} }],
+    [/git\/ref\/heads\/main/, { status: 200, body: { object: { sha: 'p1' } } }],
+    [/git\/commits\/p1/, { status: 200, body: { tree: { sha: 't0' } } }],
+  ]);
+  await assert.rejects(run(ctx, 'commit_files', { ...repo, branch: 'fix/x', message: 'change x', files: [{ path: 'app.js', edits: [{ find: 'const x = 1;\n    more();', replace: 'const x = 2;' }] }] }), /first line does appear at line 2/);
+});
+
+test('commit_files can start from another base, open a draft pull request, and refuses base = branch', async () => {
+  const ctx = mockCtx([
+    [/\/contents\/new\.txt/, { status: 404, body: {} }],
+    [/\/repos\/acme\/site$/, { status: 200, body: { default_branch: 'main' } }],
+    [/git\/ref\/heads\/feat%2Fy/, { status: 404, body: {} }],
+    [/git\/ref\/heads\/develop/, { status: 200, body: { object: { sha: 'd1' } } }],
+    [/git\/commits\/d1/, { status: 200, body: { tree: { sha: 't0' } } }],
+    [/git\/trees/, { status: 201, body: { sha: 't1' } }],
+    [/git\/commits$/, { status: 201, body: { sha: 'c1234567', html_url: 'https://gh.test/c' } }],
+    [/git\/refs$/, { status: 201, body: {} }],
+    [/\/pulls$/, { status: 201, body: { html_url: 'https://gh.test/acme/site/pull/9' } }],
+  ]);
+  const out = await run(ctx, 'commit_files', { ...repo, branch: 'feat/y', base: 'develop', message: 'add file', pr_title: 'Add file', pr_draft: true, files: [{ path: 'new.txt', content: 'hi' }] });
+  assert.equal(out.pull_request_url, 'https://gh.test/acme/site/pull/9');
+  const pr = ctx.calls.find(c => c.path.endsWith('/pulls') && c.method === 'POST').body;
+  assert.equal(pr.base, 'develop'); assert.equal(pr.draft, true);
+  await assert.rejects(run(ctx, 'commit_files', { ...repo, branch: 'develop', base: 'develop', message: 'x', files: [{ path: 'a', content: 'b' }] }), /same branch/);
+});
