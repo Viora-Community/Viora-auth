@@ -25,3 +25,22 @@ test('a read page is passed on and a failed one is reported', async () => {
   assert.equal(bad.page, null);
   assert.match(bad.note, /could not be opened.*403/);
 });
+
+import { slugQuery } from '../linked-pages.js';
+
+test('an unreadable news link is searched by the headline in its address', async () => {
+  const msn = 'https://www.msn.com/en-us/news/other/20-year-old-s-fate-after-beating-elderly-man-revealed/vi-AA2jTzIN?ocid=BingHp01&ei=28';
+  assert.equal(slugQuery(msn), "20 year old's fate after beating elderly man revealed");
+  assert.equal(slugQuery('https://site.com/2026/12/big-storm-hits-coast-1234567.html'), 'big storm hits coast');
+  assert.equal(slugQuery('https://x.com/post/12345678'), null);
+  assert.equal(slugQuery('not a url'), null);
+  const out = await readLinks([msn], async () => ({ title: '', text: '' }));
+  assert.equal(out.page, null);
+  assert.equal(out.searchQuery, "20 year old's fate after beating elderly man revealed");
+  assert.match(out.note, /searching the web for the headline/);
+  const none = await readLinks(['https://x.com/post/12345678'], async () => { throw new Error('blocked'); });
+  assert.equal(none.searchQuery, '');
+  assert.match(none.note, /paste the text/);
+  const read = await readLinks([msn], async () => ({ title: 'T', text: 'Body' }));
+  assert.equal(read.searchQuery, '');
+});

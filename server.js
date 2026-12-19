@@ -2148,12 +2148,13 @@ async function chat(req, res, user) {
   const wantsModelIntent = !!intent && intent.confidence === 'low' && msgs.length > 1 && (EDIT_TASKS.has(intent.task) || intent.task === 'continue' || intent.refersBack);
   const intentPromise = wantsModelIntent ? modelIntent(completeClassifier, plainMsgs, intent) : null;
   /* A link typed into the message is read before anything else is decided (linked-pages.js). */
-  let linkNote = '';
+  let linkNote = '', linkSearchQuery = '';
   const links = b.assistant === 'humanize' || b.page?.text ? [] : findLinks(plainMsgs);
   if (links.length) {
     if (researchRequestId && webEnabled) reportProgress('pages', 'Reading the linked page');
     const linked = await readLinks(links, async url => textOf(await safeFetch(url, 0, 8000, requestCtl.signal)));
     linkNote = linked.note;
+    linkSearchQuery = linked.searchQuery || '';
     if (linked.page) b.page = linked.page;
   }
   const possibleResearch = heuristicResearchDecision(plainMsgs, {
@@ -2234,6 +2235,8 @@ async function chat(req, res, user) {
       finalResearchPlan = { decision: 'search', query: '' };
     }
   }
+  // A link that could not be read is searched by the headline in its address, never by the words around it ("what happened here").
+  if (linkSearchQuery && webEnabled && b.assistant !== 'humanize') finalResearchPlan = { decision: 'search', query: linkSearchQuery };
   const shouldResearch = finalResearchPlan.decision === 'search';
   const researchQuery = finalResearchPlan.query || contextualResearchQuery(b.messages, b.context?.summary);
   if (!shouldResearch && !webEnabled && possibleResearch.decision !== 'direct') {
