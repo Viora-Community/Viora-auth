@@ -8,12 +8,17 @@
    price, checks the balance in the Rewards state, and deducts points inside the same per-account Rewards lock.
 
    Items
-   Themes, wallpapers, bubble styles and fonts are bought once. Credit packs can be bought again and again: each
+   Characters, themes, wallpapers, bubble styles and fonts are bought once. Credit packs can be bought again and again: each
    purchase carries a request id, so a retry can never charge twice.
 
+   Characters
+   Original anime-style characters (ids start with "ch-"). A character is bought once; how it looks (hair, eyes, outfit,
+   accessory, expression, aura) is then free to change. The browser sends option ids and the server checks every one
+   against CHARACTER_OPTIONS, so nothing but known ids is ever stored.
+
    Retired items
-   Characters and accessories are no longer sold. Whoever paid points for one gets them back, once, the first time
-   their collection is read. */
+   The first generation of characters and accessories was retired. Whoever paid points for one got them back, once, the
+   first time their collection was read. The new "ch-" ids are not in RETIRED_PRICES, so they are never refunded. */
 import crypto from 'node:crypto';
 
 export const SHOP_PREFIX = 'customize/';
@@ -67,9 +72,48 @@ export const CREDIT_PACKS = [
   pack('credits-100', '100 credits', 'Epic', 240, 100, 'The best rate per credit.')
 ];
 
-export const CATALOG = { credits: CREDIT_PACKS, themes: THEMES, wallpapers: WALLPAPERS, bubbles: BUBBLES, fonts: FONTS };
+const hero = (id, name, rarity, price, description, look) => ({ id, name, kind: 'characters', rarity, price, description, look });
+
+/** Everything a character can wear. The browser draws these; the server only accepts the ids. */
+export const CHARACTER_OPTIONS = {
+  hairStyle: [{ id: 'bob', name: 'Bob' }, { id: 'long', name: 'Long' }, { id: 'twin', name: 'Twin tails' }, { id: 'spiky', name: 'Spiky' }],
+  hairColor: [
+    { id: 'ink', name: 'Ink', hex: '#232339' }, { id: 'sakura', name: 'Sakura', hex: '#ff9ec7' }, { id: 'sky', name: 'Sky', hex: '#6fc3ff' },
+    { id: 'mint', name: 'Mint', hex: '#5fe3b0' }, { id: 'sun', name: 'Sun', hex: '#ffcf5c' }, { id: 'flame', name: 'Flame', hex: '#ff6b4a' },
+    { id: 'violet', name: 'Violet', hex: '#9b7bff' }, { id: 'snow', name: 'Snow', hex: '#eef1ff' }
+  ],
+  eyeColor: [
+    { id: 'amber', name: 'Amber', hex: '#f5a524' }, { id: 'azure', name: 'Azure', hex: '#2f9bff' }, { id: 'jade', name: 'Jade', hex: '#22c58b' },
+    { id: 'rose', name: 'Rose', hex: '#f2538f' }, { id: 'violet', name: 'Violet', hex: '#8b5cf6' }, { id: 'ruby', name: 'Ruby', hex: '#e5384f' }
+  ],
+  outfit: [
+    { id: 'academy', name: 'Academy', main: '#26346b', trim: '#f4f6ff' }, { id: 'street', name: 'Streetwear', main: '#2d2d44', trim: '#ff4fa3' },
+    { id: 'kimono', name: 'Kimono', main: '#c2185b', trim: '#ffd166' }, { id: 'tech', name: 'Techwear', main: '#16222f', trim: '#19e3ff' },
+    { id: 'mage', name: 'Mage robe', main: '#4527a0', trim: '#ffca28' }, { id: 'royal', name: 'Royal', main: '#f3efff', trim: '#7c5cff' }
+  ],
+  accessory: [{ id: 'none', name: 'None' }, { id: 'ribbon', name: 'Ribbon' }, { id: 'headphones', name: 'Headphones' }, { id: 'catears', name: 'Cat ears' }, { id: 'halo', name: 'Halo' }, { id: 'visor', name: 'Visor' }],
+  expression: [{ id: 'smile', name: 'Smile' }, { id: 'cool', name: 'Cool' }, { id: 'wink', name: 'Wink' }, { id: 'wow', name: 'Wow' }],
+  aura: [{ id: 'none', name: 'None' }, { id: 'sakura', name: 'Sakura petals' }, { id: 'stars', name: 'Stars' }, { id: 'flame', name: 'Flame' }, { id: 'frost', name: 'Frost' }]
+};
+export const LOOK_KEYS = Object.keys(CHARACTER_OPTIONS);
+const optionIds = key => new Set(CHARACTER_OPTIONS[key].map(option => option.id));
+const OPTION_IDS = Object.fromEntries(LOOK_KEYS.map(key => [key, optionIds(key)]));
+const appearance = (hairStyle, hairColor, eyeColor, outfit, accessory, expression, aura) => ({ hairStyle, hairColor, eyeColor, outfit, accessory, expression, aura });
+
+export const CHARACTERS = [
+  hero('ch-hana', 'Hana', 'Common', 80, 'A cheerful student with a bright ribbon and a bigger smile.', appearance('bob', 'sakura', 'amber', 'academy', 'ribbon', 'smile', 'none')),
+  hero('ch-ren', 'Ren', 'Common', 90, 'Headphones on, hood down, always one song from done.', appearance('spiky', 'ink', 'azure', 'street', 'headphones', 'cool', 'none')),
+  hero('ch-mio', 'Mio', 'Rare', 160, 'A playful twin-tail with cat ears and a wink for everyone.', appearance('twin', 'sky', 'rose', 'kimono', 'catears', 'wink', 'stars')),
+  hero('ch-kaito', 'Kaito', 'Rare', 180, 'Cool-headed techwear pilot with a frosted visor.', appearance('spiky', 'snow', 'ruby', 'tech', 'visor', 'cool', 'frost')),
+  hero('ch-yuna', 'Yuna', 'Epic', 320, 'A young mage whose halo glows brighter under the stars.', appearance('long', 'violet', 'violet', 'mage', 'halo', 'smile', 'stars')),
+  hero('ch-sora', 'Sora', 'Epic', 350, 'Calm and graceful, with long mint hair that drifts like petals.', appearance('long', 'mint', 'jade', 'royal', 'none', 'smile', 'sakura')),
+  hero('ch-akane', 'Akane', 'Legendary', 600, 'Twin tails of living flame and a kimono made for festivals.', appearance('twin', 'flame', 'ruby', 'kimono', 'ribbon', 'wink', 'flame')),
+  hero('ch-lumen', 'Lumen', 'Legendary', 650, 'A silver-haired royal wrapped in frost and a quiet halo.', appearance('long', 'snow', 'azure', 'royal', 'halo', 'cool', 'frost'))
+];
+
+export const CATALOG = { credits: CREDIT_PACKS, characters: CHARACTERS, themes: THEMES, wallpapers: WALLPAPERS, bubbles: BUBBLES, fonts: FONTS };
 /** The kinds that are bought once and then switched on or off. */
-export const EQUIP_KINDS = ['themes', 'wallpapers', 'bubbles', 'fonts'];
+export const EQUIP_KINDS = ['characters', 'themes', 'wallpapers', 'bubbles', 'fonts'];
 const ITEM_BY_ID = new Map(Object.values(CATALOG).flat().map(item => [item.id, item]));
 export const findItem = id => ITEM_BY_ID.get(String(id || '')) || null;
 
@@ -84,7 +128,7 @@ export function cleanState(raw, email, nowIso) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const state = {
     version: SHOP_VERSION, email, owned: perKind(() => []), equipped: perKind(() => null),
-    refund: source.refund && Number.isInteger(source.refund.points) ? source.refund : null,
+    refund: source.refund && Number.isInteger(source.refund.points) ? source.refund : null, looks: {},
     createdAt: typeof source.createdAt === 'string' ? source.createdAt : nowIso, updatedAt: nowIso
   };
   /* The old object stored the applied theme as equipped.theme. */
@@ -94,7 +138,20 @@ export function cleanState(raw, email, nowIso) {
     state.owned[kind] = [...new Set(ids.filter(id => ITEM_BY_ID.get(id)?.kind === kind))];
     if (state.owned[kind].includes(equipped[kind])) state.equipped[kind] = equipped[kind];
   }
+  /* A saved look only survives for an owned character, and only the option ids that still exist. */
+  for (const id of state.owned.characters) {
+    const saved = cleanLook(source.looks?.[id]);
+    if (saved) state.looks[id] = saved;
+  }
   return state;
+}
+
+/** Keeps only known option ids. Returns null when nothing valid is left. */
+export function cleanLook(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const key of LOOK_KEYS) if (typeof raw[key] === 'string' && OPTION_IDS[key].has(raw[key])) out[key] = raw[key];
+  return Object.keys(out).length ? out : null;
 }
 
 /** Points owed for retired items in a stored object that has not been refunded yet. */
@@ -128,6 +185,8 @@ export function createShopService({ getJson, putJson, rewards, credits, now = ()
     return {
       points: await rewards.balanceLocked(state.email),
       catalog: CATALOG,
+      options: CHARACTER_OPTIONS,
+      looks: state.looks,
       owned: state.owned,
       equipped: state.equipped,
       refund: state.refund,
@@ -179,7 +238,7 @@ export function createShopService({ getJson, putJson, rewards, credits, now = ()
 
   /** Switch an owned item on, or pass a null item id to go back to the default look. */
   async function equip(email, { kind, itemId = null } = {}, options) {
-    if (!EQUIP_KINDS.includes(kind)) throw new ShopError(400, 'unknown_kind', 'Choose a theme, wallpaper, bubble style or font.');
+    if (!EQUIP_KINDS.includes(kind)) throw new ShopError(400, 'unknown_kind', 'Choose a character, theme, wallpaper, bubble style or font.');
     return rewards.withLock(email, async () => {
       const state = await load(email);
       const id = itemId || null;
@@ -193,5 +252,21 @@ export function createShopService({ getJson, putJson, rewards, credits, now = ()
     });
   }
 
-  return { ready, status, buy, equip };
+  /** Free: change how an owned character looks. Every value must be a known option id. */
+  async function customize(email, { itemId, look: wanted } = {}, options) {
+    if (findItem(itemId)?.kind !== 'characters') throw new ShopError(404, 'unknown_item', 'That character does not exist.');
+    if (!wanted || typeof wanted !== 'object' || Array.isArray(wanted)) throw new ShopError(400, 'bad_look', 'Choose how the character should look.');
+    for (const [key, value] of Object.entries(wanted)) {
+      if (!LOOK_KEYS.includes(key) || typeof value !== 'string' || !OPTION_IDS[key].has(value)) throw new ShopError(400, 'bad_look', 'That style is not available.', { key });
+    }
+    return rewards.withLock(email, async () => {
+      const state = await load(email);
+      if (!state.owned.characters.includes(itemId)) throw new ShopError(403, 'not_owned', 'Buy this character before you change its look.');
+      state.looks[itemId] = { ...(state.looks[itemId] || {}), ...wanted };
+      await save(state);
+      return view(state, options);
+    });
+  }
+
+  return { ready, status, buy, equip, customize };
 }

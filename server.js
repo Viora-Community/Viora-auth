@@ -3039,7 +3039,7 @@ http.createServer(async (req, res) => {
     }
 
     // Viora Shop: the browser sends an item id, never a price, a balance or a credit amount. The server decides all three.
-    if (u.pathname === '/api/shop' || u.pathname === '/api/shop/buy' || u.pathname === '/api/shop/equip') {
+    if (u.pathname === '/api/shop' || u.pathname === '/api/shop/buy' || u.pathname === '/api/shop/equip' || u.pathname === '/api/shop/customize') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
       const email = normEmail(user.email), isRead = u.pathname === '/api/shop';
@@ -3051,6 +3051,9 @@ http.createServer(async (req, res) => {
         const unlimited = await creditExempt(user, await credits.getConfig());
         if (isRead) return json(res, 200, await shop.status(email, { unlimited }));
         let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+        if (u.pathname.endsWith('/customize')) {
+          return json(res, 200, await shop.customize(email, { itemId: typeof body.itemId === 'string' ? body.itemId.slice(0, 64) : '', look: body.look }, { unlimited }));
+        }
         if (u.pathname.endsWith('/buy')) {
           const itemId = typeof body.itemId === 'string' ? body.itemId.slice(0, 64) : '';
           if (!itemId) return json(res, 400, { error: 'Choose an item to buy.' });

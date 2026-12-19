@@ -378,11 +378,14 @@ On Render, the server visits its own address and sends the Flash model a one-wor
 
 ## Shop (`shop.js`)
 
-Viora Points buy themes, chat wallpapers, bubble styles, fonts and credit packs (bonus credits that never expire).
+Viora Points buy original anime-style characters, themes, chat wallpapers, bubble styles, fonts and credit packs (bonus credits that never expire).
 Prices live only on the server. Routes (Bearer token): `GET /api/shop`, `POST /api/shop/buy` with `{ itemId, requestId }`
-(`requestId` is required for credit packs, so a retry is not charged twice) and `POST /api/shop/equip` with
-`{ kind, itemId }`. Characters and accessories are retired: points spent on them are returned once, the first time the
-account's shop is read. State stays in `customize/<sha256 of email>.json`.
+(`requestId` is required for credit packs, so a retry is not charged twice), `POST /api/shop/equip` with `{ kind, itemId }`,
+and `POST /api/shop/customize` with `{ itemId, look }`, which changes an owned character's hair, eyes, outfit, accessory,
+expression or aura for free. Every value in `look` must be an option id from `CHARACTER_OPTIONS` (sent as `options` by
+`GET /api/shop`); anything else is rejected and nothing unknown is stored. Character ids start with `ch-`.
+The first-generation characters and accessories are retired: points spent on them are returned once, the first time the
+account's shop is read (the new `ch-` ids are never refunded). State stays in `customize/<sha256 of email>.json`.
 
 ## Viora Community messaging (`community.js`, `community-messages.js`)
 
