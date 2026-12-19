@@ -7,7 +7,7 @@ const FIXED = { humanizer: 'human', 'pro-search': 'search', code: 'math', math: 
 /* Tools that open their own page instead of a chat assistant. The page cannot be remapped from Labs Management. */
 const FIXED_HREF = { motion: '/labs/motion' };
 const HREF_PATTERN = /^\/labs\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MOTION_TOOL = { id:'motion',name:'Viora Motion',short:'Describe a picture and Viora Motion generates it as an AI image.',description:'Viora Motion turns a text description into an image with NVIDIA’s FLUX.1 Schnell model. Describe the picture, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Image',icon:'✦',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
+const MOTION_TOOL = { id:'motion',name:'Viora Image',short:'Describe a picture and Viora Image generates it as an AI image.',description:'Viora Image turns a text description into an image with NVIDIA’s FLUX.1 Schnell model. Describe the picture, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Image',icon:'✦',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
 const IMAGE_TYPES = {
   'image/png': { ext: 'png', valid: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) },
   'image/jpeg': { ext: 'jpg', valid: b => b.length >= 3 && b[0] === 255 && b[1] === 216 && b[2] === 255 },
@@ -95,7 +95,7 @@ const isLive = a => a.status === 'published' && (!a.publishedAt || Date.parse(a.
 async function readTools(deps) {
   const stored = await deps.getJson(TOOLS_KEY);
   if (!Array.isArray(stored?.tools)) return defaultLabsTools();
-  /* Viora Motion is added once to lists saved before it existed. After the next save the list carries motionSeeded, so deleting it from Labs Management sticks. */
+  /* Viora Image is added once to lists saved before it existed. After the next save the list carries motionSeeded, so deleting it from Labs Management sticks. */
   if (stored.motionSeeded !== true && !stored.tools.some(t => t.id === MOTION_TOOL.id)) {
     return [...stored.tools, { ...MOTION_TOOL, order: Math.max(0, ...stored.tools.map(t => Number(t.order) || 0)) + 1 }];
   }

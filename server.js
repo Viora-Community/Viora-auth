@@ -2646,7 +2646,7 @@ async function flashComplete(messages, { vision = false, maxTokens = 400, temper
   }
   throw new Error('Viora Flash unavailable');
 }
-/* Credits: Viora Motion is the "motion" feature of the credit system (credits.js), so its cost is editable in the admin like every other feature.
+/* Credits: Viora Image (formerly Viora Motion) is the "motion" feature of the credit system (credits.js), so its cost is editable in the admin like every other feature.
    Administrators and premium accounts are exempt as the credit configuration says; credits are returned if the video fails. */
 async function chargeMotionCredits(user) {
   if (!b2Ready()) return { ok: true, charged: 0 };
@@ -2658,14 +2658,14 @@ async function chargeMotionCredits(user) {
     return { ok: true, charged: reservation.charged ? reservation.cost : 0, reservation };
   } catch (error) {
     if (error instanceof CreditError) return { ok: false, charged: 0, cost: error.extra?.cost, message: error.message };
-    console.error('[credits] could not check credits for Viora Motion:', error?.message || error);
+    console.error('[credits] could not check credits for Viora Image:', error?.message || error);
     if (CREDITS_FAIL_OPEN) return { ok: true, charged: 0 };
     return { ok: false, charged: 0, message: 'Your credits could not be checked right now, so nothing was charged. Please try again in a moment.' };
   }
 }
 async function refundMotionCredits(user, charge) {
   if (!charge?.reservation?.charged) return;
-  await credits.refund(normEmail(user.email), charge.reservation, 'Viora Motion video failed, credits returned.');
+  await credits.refund(normEmail(user.email), charge.reservation, 'Viora Image failed, credits returned.');
 }
 async function motionCreditCost(user) {
   try {
@@ -2921,7 +2921,7 @@ http.createServer(async (req, res) => {
     }
     if (u.pathname.startsWith('/api/motion/')) {
       const user = await userOf(req);
-      if (!user) return json(res, 401, { error: 'Please sign in to use Viora Motion.' });
+      if (!user) return json(res, 401, { error: 'Please sign in to use Viora Image.' });
       return await motion.handle(req, res, u, { user, cors });
     }
     if (u.pathname === '/api/plugins' || u.pathname.startsWith('/api/plugins/')) return await plugins.handle(req, res, u, { userOf, cors, readBody });
