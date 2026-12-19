@@ -44,7 +44,7 @@ async function setup({ alwaysShort = false, correctMissingFacts = false } = {}) 
   const child = spawn(process.execPath, ['server.js'], {
     cwd: root, stdio: 'ignore',
     env: { ...process.env, PORT: String(serverPort), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x',
-      TOKEN_SECRET: secret, HUMANIZER_MODELS: '', NVIDIA_API_KEY: 'test-key', NVIDIA_API_URL: 'http://127.0.0.1:' + provider.address().port }
+      TOKEN_SECRET: secret, HUMANIZER_MODELS: '', NVIDIA_API_KEY: 'test-key', STARTERS_DISABLED: '1', NVIDIA_API_URL: 'http://127.0.0.1:' + provider.address().port }
   });
   const base = 'http://127.0.0.1:' + serverPort;
   for (let i = 0; i < 100; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(resolve => setTimeout(resolve, 100)); }

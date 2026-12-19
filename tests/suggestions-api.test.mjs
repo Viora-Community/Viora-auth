@@ -51,7 +51,7 @@ test('follow-ups and starters over HTTP', { timeout: 60000 }, async t => {
   const child = spawn(process.execPath, ['server.js'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: ['ignore', 'ignore', 'ignore'],
     env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'suggestions-test-secret',
-      NVIDIA_API_KEY: 'nvapi-test', NVIDIA_API_URL: 'http://127.0.0.1:' + nv.port, B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.port, B2_REGION: 'us-test-1',
+      NVIDIA_API_KEY: 'nvapi-test', STARTERS_DISABLED: '1', NVIDIA_API_URL: 'http://127.0.0.1:' + nv.port, B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.port, B2_REGION: 'us-test-1',
       B2_FAILOVER_ENABLED: 'false', B2_SECONDARY_ENABLED: 'false', GROQ_API_KEY: '', BRAVE_SEARCH_API_KEY: '', TAVILY_API_KEY: '' }
   });
   t.after(() => { child.kill(); b2.server.close(); nv.server.close(); });

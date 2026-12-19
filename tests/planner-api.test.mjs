@@ -70,7 +70,7 @@ test('planner attachments, recurring tasks, persistence, and account isolation u
   const authRoot = fileURLToPath(new URL('..', import.meta.url));
   const child = spawn(process.execPath, ['server.js'], {
     cwd: authRoot,
-    env: { ...process.env, PORT: String(authPort), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'test-client', GOOGLE_CLIENT_SECRET: 'test-client-secret', TOKEN_SECRET: tokenSecret, NVIDIA_FLASH_KEY: 'test-ai-key', NVIDIA_API_URL: 'http://127.0.0.1:' + aiPort + '/v1',
+    env: { ...process.env, PORT: String(authPort), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'test-client', GOOGLE_CLIENT_SECRET: 'test-client-secret', TOKEN_SECRET: tokenSecret, NVIDIA_FLASH_KEY: 'test-ai-key', STARTERS_DISABLED: '1', NVIDIA_API_URL: 'http://127.0.0.1:' + aiPort + '/v1',
       B2_KEY_ID: 'test-key-id', B2_APP_KEY: 'test-b2-secret', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2Port, B2_REGION: 'us-test-1' },
     stdio: 'ignore'
   });

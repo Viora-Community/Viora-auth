@@ -34,7 +34,7 @@ async function mockProvider(script) {
 }
 async function startServer(nvUrl) {
   const port = await freePort();
-  const child = spawn(process.execPath, ['server.js'], { cwd: root, stdio: 'ignore', env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: secret, NVIDIA_API_KEY: 'nvapi-test', NVIDIA_API_URL: nvUrl } });
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, stdio: 'ignore', env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: secret, NVIDIA_API_KEY: 'nvapi-test', STARTERS_DISABLED: '1', NVIDIA_API_URL: nvUrl } });
   const base = 'http://127.0.0.1:' + port;
   for (let i = 0; i < 80; i++) { try { if ((await fetch(base)).ok) return { base, child }; } catch {} await new Promise(r => setTimeout(r, 100)); }
   child.kill(); throw new Error('server did not start');
