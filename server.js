@@ -23,7 +23,7 @@ import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH }
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
-import { createMotionService } from './motion.js';
+import { createMotionImageService } from './motion-image.js';
 import { createPluginService } from './plugins/service.js';
 import githubPlugin from './plugins/catalog/github.js';
 import sherlockPlugin from './plugins/catalog/sherlock.js';
@@ -2612,7 +2612,7 @@ async function chat(req, res, user) {
   }
 }
 
-/* ================= Viora Motion (NVIDIA image-to-video) + Viora Flash prompt help: see motion.js ================= */
+/* ================= Viora Motion (NVIDIA FLUX image generation) + Viora Flash prompt help: see motion-image.js (the old video service is motion.js) ================= */
 async function flashComplete(messages, { vision = false, maxTokens = 400, temperature = 0.7 } = {}) {
   const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
   if (!key) throw new Error('no key');
@@ -2675,7 +2675,7 @@ async function motionCreditCost(user) {
     return config.costs.motion || 0;
   } catch { return 0; }
 }
-const motion = createMotionService({
+const motion = createMotionImageService({
   flash: flashComplete, isAdmin: user => ADMIN_EMAILS.has(user.email), chargeCredits: chargeMotionCredits, refundCredits: refundMotionCredits, creditCostFor: motionCreditCost
 });
 
