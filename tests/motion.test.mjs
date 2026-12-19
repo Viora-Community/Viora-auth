@@ -297,7 +297,7 @@ async function startServer(nvBase) {
   const port = await freePort(), base = 'http://127.0.0.1:' + port;
   const child = spawn(process.execPath, ['server.js'], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'ignore',
     env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'motion-test-secret', NVIDIA_API_KEY: KEY,
-      NVIDIA_API_URL: nvBase + '/v1', NVIDIA_VIDEO_URL: nvBase + '/v1/cosmos/nvidia/cosmos3-nano', MOTION_IMAGE_URL: nvBase + '/v1/genai/black-forest-labs/flux.1-schnell', MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50', B2_KEY_ID: '', B2_APP_KEY: '', B2_BUCKET: '', B2_ENDPOINT: '' } });
+      NVIDIA_API_URL: nvBase + '/v1', NVIDIA_VIDEO_URL: nvBase + '/v1/cosmos/nvidia/cosmos3-nano', MOTION_IMAGE_URL: nvBase + '/v1/genai/black-forest-labs/flux.1-schnell', STARTERS_DISABLED: '1', MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50', B2_KEY_ID: '', B2_APP_KEY: '', B2_BUCKET: '', B2_ENDPOINT: '' } });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
   const call = async (path, { method = 'GET', body, token } = {}) => { const r = await fetch(base + path, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const type = r.headers.get('content-type') || ''; return { status: r.status, type, data: type.includes('json') ? await r.json() : Buffer.from(await r.arrayBuffer()) }; };

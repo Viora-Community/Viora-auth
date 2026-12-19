@@ -2843,7 +2843,9 @@ async function handleDeepResearch(req, res, u) {
 }
 
 const starterService = createStarterService({ search: (query, mode) => searchWeb(query, mode), complete: (messages, options) => flashComplete(messages, options), log: (...args) => console.warn('[starters]', ...args) });
-if (process.env.NODE_ENV !== 'test') starterService.start();
+/* Starters are built on demand too, so the boot-time build is skipped wherever background workers are switched off. Spawned test servers
+   point at a scripted AI provider, and a build at boot would use up its first scripted reply. */
+if (process.env.NODE_ENV !== 'test' && process.env.INTEL_WORKER_DISABLED !== '1' && process.env.STARTERS_DISABLED !== '1') starterService.start();
 
 http.createServer(async (req, res) => {
   const u = new URL(req.url, BASE);
