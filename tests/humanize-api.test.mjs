@@ -65,7 +65,7 @@ test('a complete 12-word stream is discarded and the next model supplies the ful
   const output = events.map(event => event.choices?.[0]?.delta?.content || '').join('');
   assert.equal(result.status, 200);
   assert.ok(events.some(event => event.viora_retry), 'fallback is reported');
-  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'moonshotai/kimi-k3']);
+  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'nvidia/nemotron-3.5-lightning-30b-a3b']);
   assert.equal(output.split(/\s+/).filter(Boolean).length, 700);
   assert.doesNotMatch(result.text, /This answer is only twelve words/);
   assert.match(result.text, /data: \[DONE\]/);
@@ -108,7 +108,7 @@ test('if every model returns a short answer, no rewrite text is exposed as compl
   const draft = Array.from({ length: 1119 }, (_, i) => 'draft' + i).join(' ');
   const result = await humanize(ctx.base, draft);
   const events = [...result.text.matchAll(/^data: (\{.*\})$/gm)].map(match => JSON.parse(match[1]));
-  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'moonshotai/kimi-k3', 'z-ai/glm-5.3']);
+  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'nvidia/nemotron-3.5-lightning-30b-a3b', 'z-ai/glm-5.3-flash']);
   assert.ok(events.some(event => event.viora_incomplete));
   assert.equal(events.flatMap(event => event.choices?.[0]?.delta?.content || '').join(''), '');
   assert.match(result.text, /data: \[DONE\]/);
