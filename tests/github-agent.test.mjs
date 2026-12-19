@@ -365,3 +365,25 @@ test('commit_files can start from another base, open a draft pull request, and r
   assert.equal(pr.base, 'develop'); assert.equal(pr.draft, true);
   await assert.rejects(run(ctx, 'commit_files', { ...repo, branch: 'develop', base: 'develop', message: 'x', files: [{ path: 'a', content: 'b' }] }), /same branch/);
 });
+
+test('the GitHub guide covers read-only questions, existing pull requests, failure recovery and secrets', () => {
+  for (const part of [/Questions are read-only/, /Work on an existing pull request/, /not_found/, /missing_permission/, /reauthorization_required/, /Never repeat a call that already failed/, /Never put secrets in a commit/]) assert.match(githubPlugin.guide, part, String(part));
+});
+
+test('GitHub is offered for branch, workflow and merge-conflict requests but not for unrelated talk', () => {
+  const re = githubPlugin.keywords;
+  for (const yes of ['delete the branch fix/login', 'list my branches', 'why did the github actions run fail', 'resolve the merge conflict']) assert.ok(re.test(yes), yes);
+  for (const no of ['the bank branch opens at nine', 'write a poem about git', 'how do tree branches grow']) assert.ok(!re.test(no), no);
+});
+
+test('an identical call that already failed is not sent to the service a second time', async () => {
+  const calls = [];
+  const service = { execute: async ({ actionId }) => { calls.push(actionId); return { ok: false, error: { code: 'not_found', message: 'GitHub could not find that.' } }; } };
+  const call = '```viora-plugin\n{"plugin":"github","action":"read_file","input":{"owner":"acme","repo":"site","path":"missing.js"}}\n```';
+  const replies = [call, call, 'I could not find missing.js.'];
+  const seen = [];
+  const out = await runPluginAgent({ service, user: {}, plugins: [{ mod: githubPlugin, name: 'GitHub', connected: true }], messages: [{ role: 'user', content: 'read missing.js in acme/site on github' }], callModel: async m => { seen.push(m.at(-1)?.content); return replies.shift(); }, emit: () => {} });
+  assert.deepEqual(calls, ['read_file'], 'the service ran the failing call once');
+  assert.match(seen[2], /already failed/);
+  assert.match(out.text, /could not find missing\.js/);
+});
