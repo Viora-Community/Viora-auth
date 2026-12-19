@@ -615,3 +615,31 @@ test('the chat prompt carries the GitHub working guide', () => {
   const prompt = buildPrompt([{ mod: githubPlugin, name: 'GitHub', connected: true }]);
   for (const part of ['search_code', 'find_files', 'Read before editing']) assert.ok(prompt.includes(part), part);
 });
+
+test('chat agent: after the step or time limit the model is made to write an answer instead of stopping silently', async () => {
+  const { runPluginAgent, MAX_STEPS } = await import('../plugins/agent.js');
+  const githubPlugin = (await import('../plugins/catalog/github.js')).default;
+  const call = '```viora-plugin\n{"plugin":"github","action":"get_repository","input":{"owner":"a","repo":"b"}}\n```';
+  const service = { execute: async () => ({ ok: true, data: { full_name: 'a/b' } }) };
+  const plugins = [{ mod: githubPlugin, name: 'GitHub', connected: true }];
+  const messages = [{ role: 'user', content: 'are there any errors in a/b on github' }];
+  // never stops calling tools: the last model call is the wrap-up and it answers
+  let n = 0, last = '';
+  const out = await runPluginAgent({ service, user: {}, plugins, messages, emit: () => {}, callModel: async m => { n++; last = m.at(-1).content; return /No more tool calls/.test(last) ? 'I read a/b. No errors found in what I read; nothing was run.' : call; } });
+  assert.match(out.text, /No errors found/);
+  assert.ok(n <= MAX_STEPS, 'bounded');
+  // time budget: wraps up early
+  let tick = 0, calls = 0;
+  const timed = await runPluginAgent({ service, user: {}, plugins, messages, emit: () => {}, budgetMs: 100, now: () => (tick += 60), callModel: async m => { calls++; return /No more tool calls/.test(m.at(-1).content) ? 'Summary from what I read.' : call; } });
+  assert.match(timed.text, /Summary from what I read/);
+  assert.ok(calls <= 4, `stopped early (${calls} calls)`);
+  // a model that keeps calling tools even at the wrap-up still gives the person a plain notice, not an empty reply
+  const stubborn = await runPluginAgent({ service, user: {}, plugins, messages, emit: () => {}, budgetMs: 0, callModel: async () => call });
+  assert.match(stubborn.text, /ran out of time/);
+});
+
+test('review-style questions keep the stronger models', async () => {
+  const { pluginChain } = await import('../plugins/agent.js');
+  const say = (...t) => t.map(content => ({ role: 'user', content }));
+  assert.deepEqual(pluginChain(say('Is there any errors in my Repo: Viora-website'), ['big'], ['fast']), ['big']);
+});

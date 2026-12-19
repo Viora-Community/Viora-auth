@@ -3,6 +3,7 @@
    Guarantees: the model never sees a result that was not returned by the service, a write action never runs without the person's
    confirmation, and if the last call failed the reply says so in words the server wrote, whatever the model concluded. */
 export const MAX_STEPS = 16; // finding, reading and then changing code takes several calls
+export const TIME_BUDGET_MS = 150000; // after this long the model must write its answer from what it has read
 const BLOCK = /```viora-plugin[^\S\n]*\n?([\s\S]*?)```/i;
 
 const LINE_BLOCK = /```viora-plugin[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```/i;
@@ -33,7 +34,7 @@ export function selectPlugins(available, messages, { wantsLinux = false } = {}) 
   return wantsLinux ? [] : matched;
 }
 
-const HEAVY_WORK = /\b(?:add|fix|chang|writ|edit|commit|creat|build|mak|updat|refactor|implement|remov|delet|renam|code|review|debug|explain|summari[sz]|pull request)/i;
+const HEAVY_WORK = /\b(?:add|fix|chang|writ|edit|commit|creat|build|mak|updat|refactor|implement|remov|delet|renam|code|review|debug|explain|summari[sz]|pull request|errors?|bugs?|problems?|issues? with|broken|wrong|check|audit|scan|analy[sz]|improv|optimi[sz]|secur|vulnerab)/i;
 
 /** Simple lookups go to the fast models first. Code and analysis, including a short "yes, do it" after them, keep the chosen ones. */
 export function pluginChain(messages, chain, fast, { keep = false } = {}) {
@@ -83,12 +84,15 @@ const cap = (value, max = 60000) => { const json = JSON.stringify(value); return
 /**
  * @returns {Promise<{text:string, aborted?:boolean}>}  `emit` receives { viora_plugin_call: {...} } events for the browser.
  */
-export async function runPluginAgent({ service, user, plugins, messages, callModel, emit, aborted = () => false }) {
+export async function runPluginAgent({ service, user, plugins, messages, callModel, emit, aborted = () => false, budgetMs = TIME_BUDGET_MS, now = Date.now }) {
+  const startedAt = now();
   const byId = new Map(plugins.map(p => [p.mod.id, p]));
   const history = [...messages];
   const failures = new Map();
   for (let step = 0; step < MAX_STEPS; step++) {
     if (aborted()) return { text: '', aborted: true };
+    // Out of steps or time: stop reading and make the model write what it found, instead of ending with no answer.
+    if (step >= MAX_STEPS - 1 || now() - startedAt > budgetMs) return finalAnswer({ history, failures, callModel, aborted });
     const reply = await callModel(history);
     const parsed = parsePluginCall(reply);
     if (!parsed) return { text: appendFailures(reply, failures) };
@@ -149,11 +153,24 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
       history.push({ role: 'assistant', content: reply }, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: false, error: out.error })}` });
     }
   }
-  return { text: appendFailures('I could not finish that within the allowed number of steps.', failures) };
+  return finalAnswer({ history, failures, callModel, aborted });
 }
 
 /** Whatever the model wrote, a call that ended in failure is always stated plainly. */
 function appendFailures(text, failures) {
   if (!failures.size) return String(text || '').trim();
   return `${String(text || '').trim()}\n\n⚠️ Not completed:\n${[...failures.values()].map(x => `- ${x}`).join('\n')}`.trim();
+}
+
+const WRAP_UP = 'No more tool calls are available. Write your final answer now, in normal prose and with no tool block, using only the results above: what you checked, what you found (name the files and lines), what you could not check (nothing was run or tested), and the next step you suggest.';
+
+/** One last call with tools switched off, so a long investigation always ends in a written answer. */
+async function finalAnswer({ history, failures, callModel, aborted }) {
+  if (aborted()) return { text: '', aborted: true };
+  try {
+    const reply = await callModel([...history, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: false, error: WRAP_UP })}` }]);
+    const text = String(reply || '').replace(/```viora-plugin[\s\S]*?(```|$)/gi, '').trim();
+    if (text) return { text: appendFailures(text, failures) };
+  } catch { /* fall through to the plain notice */ }
+  return { text: appendFailures('I ran out of time before I could write this up. The results above are real, so ask me to continue and I will pick up from them.', failures) };
 }
