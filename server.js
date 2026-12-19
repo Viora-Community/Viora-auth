@@ -2616,20 +2616,33 @@ async function chat(req, res, user) {
 async function flashComplete(messages, { vision = false, maxTokens = 400, temperature = 0.7 } = {}) {
   const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
   if (!key) throw new Error('no key');
-  const chain = vision ? ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.2-90b-vision-instruct'] : ASSIST.flash.chain;
-  const live = chain.filter(modelUp);
-  for (const model of live.length ? live : chain.slice(0, 1)) {
-    try {
-      const r = await fetch(`${NV}/chat/completions`, {
-        method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, stream: false, ...(vision ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
-        signal: AbortSignal.timeout(vision ? 40000 : 20000)
-      });
-      if (!r.ok) { modelFail(model, r.status); continue; }
-      const text = (await r.json())?.choices?.[0]?.message?.content;
-      if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
-      modelFail(model, 200);
-    } catch { modelFail(model, 0); }
+  const attempt = async (chain, msgs, withVision) => {
+    const live = chain.filter(modelUp);
+    for (const model of live.length ? live : chain.slice(0, 1)) {
+      try {
+        const r = await fetch(`${NV}/chat/completions`, {
+          method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: maxTokens, stream: false, ...(withVision ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+          signal: AbortSignal.timeout(withVision ? 40000 : 20000)
+        });
+        if (!r.ok) { console.warn('[flash]', model, 'answered', r.status); modelFail(model, r.status); continue; }
+        const text = (await r.json())?.choices?.[0]?.message?.content;
+        if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
+        modelFail(model, 200);
+      } catch (e) { console.warn('[flash]', model, 'failed', e?.name || 'error'); modelFail(model, 0); }
+    }
+    return '';
+  };
+  if (vision) {
+    const seen = await attempt(['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.2-90b-vision-instruct'], messages, true);
+    if (seen) return seen;
+    /* Neither vision model answered: still help from the words alone rather than failing the whole request. */
+    const plain = messages.map(m => Array.isArray(m.content) ? { ...m, content: m.content.filter(part => part?.type === 'text').map(part => part.text).join('\n') } : m);
+    const text = await attempt(ASSIST.flash.chain, plain, false);
+    if (text) return text;
+  } else {
+    const text = await attempt(ASSIST.flash.chain, messages, false);
+    if (text) return text;
   }
   throw new Error('Viora Flash unavailable');
 }
