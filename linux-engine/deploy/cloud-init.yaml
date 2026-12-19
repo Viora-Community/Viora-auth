@@ -1,0 +1,8 @@
+#cloud-config
+# Paste this into the "user data" / "cloud-init" box when you create a NEW Ubuntu 24.04 server
+# (Oracle Cloud, Hetzner, DigitalOcean, AWS and others all have that box). The server then installs the
+# Viora Linux Engine by itself on first boot. Afterwards, log in and read /root/viora-engine-render-settings.txt
+# (or the log at /var/log/viora-engine-install.log) for the two values to paste into Render.
+package_update: true
+runcmd:
+  - [ bash, -c, "curl -fsSL https://raw.githubusercontent.com/Viora-Community/Viora-auth/main/linux-engine/deploy/quick-install.sh | bash > /var/log/viora-engine-install.log 2>&1" ]

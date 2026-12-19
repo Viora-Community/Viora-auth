@@ -291,7 +291,7 @@ Viora can use a private Linux computer (see `linux-engine/README.md`) for tasks 
 * `linux-client.js` signs and sends engine requests. `linux-credits.js` is the allowance: **1,000 credits per 5-hour window** per account, opened by the first spend. Commands cost 5 + 1 per second (+5 with network), reading 1, writing 2. Administrators are not limited but are recorded.
 * `linux-agent.js` is the tool loop. When a message looks like it needs a computer, the engine is online and not suspended, the model is told about its tools, runs them, and reads the *real* results (exit code, stdout, stderr) before answering. Failures, timeouts and out-of-credit refusals are passed back verbatim and shown to the person as `viora_linux` events.
 * `GET /api/linux/usage` (signed-in user) and `GET|POST /api/admin/linux/*` (admin: status, history, usage, suspend, resume, restart, workspace reset; all audited). Deleting an account also deletes its Linux home.
-* Environment: `LINUX_ENGINE_URL`, `LINUX_ENGINE_SECRET` (both required to enable), `LINUX_CREDITS_PER_WINDOW`, `LINUX_WINDOW_HOURS`, `LINUX_MAX_STEPS`. Without them the feature is simply off.
+* Environment: `LINUX_ENGINE_URL`, `LINUX_ENGINE_SECRET` (both required to enable), `LINUX_CREDITS_PER_WINDOW`, `LINUX_WINDOW_HOURS`, `LINUX_MAX_STEPS`. Without them the feature is simply off. To switch it on, follow `linux-engine/GETTING-STARTED.md` (one command on a fresh Ubuntu 24.04 server).
 * The existing chat credits (`CREDITS_ENFORCED`, 1 per answer) are separate and unchanged.
 
 ## Plugins (connected apps)

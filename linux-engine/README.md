@@ -48,6 +48,8 @@ browser ── Render: Viora-auth ──(HTTPS, HMAC-signed)──► Caddy ► 
 
 ## Deploy
 
+**New here? Start with [GETTING-STARTED.md](GETTING-STARTED.md): one command on a fresh Ubuntu 24.04 server (`deploy/quick-install.sh`, or paste `deploy/cloud-init.yaml` when creating the server). The manual steps below do the same thing.**
+
 1. Create the Ubuntu 24.04 instance. In the VCN security list open only TCP 443 (and TCP 22 from your own address). Do not open 8787 or 8788.
 2. Copy `linux-engine/` to the host and run `sudo bash deploy/setup-ubuntu-24.04.sh`. It prints that `ENGINE_SECRET` was generated.
 3. Put `deploy/Caddyfile.example` (with your domain) at `/etc/caddy/Caddyfile` and `sudo systemctl restart caddy`.
