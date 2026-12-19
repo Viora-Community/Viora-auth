@@ -8,6 +8,10 @@ const searchCache = new Map();
 
 const STOP_WORDS = new Set(('a an the to for of in on at and or but with from by is are was were be plan make create help me my your our their this that what how when where why can could would should please today latest recent best good guide official trip travel itinerary vacation visit things attractions city country find search information about book books author authors internet web online contents chapters').split(' '));
 const words = value => [...new Set(String(value || '').toLowerCase().replace(/https?:\/\/\S+/g, ' ').replace(/[^a-z0-9]+/g, ' ').split(/\s+/).filter(word => word.length > 2 && !STOP_WORDS.has(word)))];
+/* Handles and hyphenated names such as "Mr-A-Hacker" must match as a whole. Splitting them leaves only generic
+   fragments ("hacker"), because words() drops tokens of two letters or fewer, and unrelated pages then pass. */
+const identifierKeys = query => [...new Set((String(query || '').match(/[a-z0-9]+(?:[-_][a-z0-9]+)+/gi) || [])
+  .map(token => token.toLowerCase().replace(/[^a-z0-9]/g, '')).filter(key => key.length >= 4))];
 const plainText = value => decodeXml(value).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 const normalizeTitle = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
@@ -107,6 +111,7 @@ function classifyIntent(query, bookTitle) {
 
 function normalizeResults(items, query, intent, bookTitle) {
   const queryTokens = bookTitle ? words(bookTitle) : words(query).filter(word => !/^\d+$/.test(word));
+  const identifiers = bookTitle ? [] : identifierKeys(query);
   const matches = [];
   for (const item of items) {
     try {
@@ -121,6 +126,12 @@ function normalizeResults(items, query, intent, bookTitle) {
       const normalizedTitle = normalizeTitle(title);
       const exactTitleMatch = !!bookTitle && (normalizedTitle === normalizeTitle(bookTitle) || normalizedTitle.startsWith(normalizeTitle(bookTitle) + ' '));
       const fullTitleMention = !!bookTitle && normalizeTitle(`${title} ${snippet}`).includes(normalizeTitle(bookTitle));
+
+      // A handle-style query (Mr-A-Hacker) must appear in full in the title, snippet or URL
+      if (intent !== 'book' && identifiers.length) {
+        const haystack = `${title} ${snippet} ${url.href}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!identifiers.some(key => haystack.includes(key))) continue;
+      }
 
       // Minimum match thresholds
       if (intent === 'book' && !exactTitleMatch) {
@@ -139,7 +150,8 @@ function normalizeResults(items, query, intent, bookTitle) {
       // Freshness: apply recency boost for all intents (not just news)
       const freshness = item.publishedAt ? sourceRecencyScore(item.publishedAt) : 0;
 
-      let relevanceScore = exactTitleMatch ? 100 : Math.round((overlap * 3 + titleMatches * 2) * typeWeight) + freshness;
+      const topicScore = exactTitleMatch ? 100 : Math.round((overlap * 3 + titleMatches * 2) * typeWeight);
+      let relevanceScore = topicScore + freshness;
       const text = `${title} ${snippet}`.toLowerCase();
       if (intent === 'travel') {
         if (/\b(dictionary|definition|thesaurus|word meaning|synonym|etymology)\b/i.test(text)) relevanceScore -= 12;
@@ -167,7 +179,7 @@ function normalizeResults(items, query, intent, bookTitle) {
         if (relevanceScore > duplicate.relevanceScore) {
           Object.assign(duplicate, {
             title, url: url.href, snippet, relevanceScore,
-            relevance: relevanceScore >= 8 ? 'high' : 'medium',
+            relevance: topicScore >= 8 ? 'high' : 'medium', topicScore,
             canonical, titleKey, snippetKey
           });
         }
@@ -181,7 +193,7 @@ function normalizeResults(items, query, intent, bookTitle) {
         ...(item.publisherUrl ? { publisherUrl: item.publisherUrl } : {}),
         ...(item.publishedAt ? { publishedAt: plainText(item.publishedAt).slice(0, 80) } : {}),
         relevanceScore,
-        relevance: relevanceScore >= 8 ? 'high' : 'medium',
+        relevance: topicScore >= 8 ? 'high' : 'medium', topicScore,
         canonical, titleKey, snippetKey, typeWeight, freshness
       });
     } catch {}
@@ -192,7 +204,7 @@ function normalizeResults(items, query, intent, bookTitle) {
     if (!existing || result.relevanceScore > existing.relevanceScore) unique.set(result.canonical, result);
   }
   return [...unique.values()].sort((a, b) => b.relevanceScore - a.relevanceScore).slice(0, 8)
-    .map(({ canonical, titleKey, snippetKey, typeWeight, freshness, ...source }) => source);
+    .map(({ canonical, titleKey, snippetKey, typeWeight, freshness, topicScore, ...source }) => source);
 }
 
 function errorText(error) {

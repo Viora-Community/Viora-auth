@@ -235,3 +235,24 @@ test('Tavily supplies sources when TAVILY_API_KEY is configured, and failures fa
     else process.env.TAVILY_API_KEY = previousKey;
   }
 });
+
+test('a handle query such as Mr-A-Hacker rejects pages that only share the generic word "hacker"', async () => {
+  const fresh = new Date().toUTCString();
+  const fetchImpl = async url => String(url).includes('bing.com')
+    ? response(rss([
+        { title: 'Man sentenced after beating elderly relative', url: 'https://news.example/assault', description: 'Local news. Related: how a hacker stole data. Beating of an elderly man.', pubDate: fresh },
+        { title: 'Mr-A-Hacker - GitHub', url: 'https://github.com/Mr-A-Hacker', description: 'Mr-A-Hacker has 3 repositories available.' }
+      ]))
+    : response('', 404);
+  const result = await searchWeb('Mr-A-Hacker', 'quick', null, fetchImpl);
+  assert.deepEqual(result.sources.map(source => source.url), ['https://github.com/Mr-A-Hacker']);
+});
+
+test('a handle query with no matching page reports no relevant sources instead of unrelated news', async () => {
+  const fetchImpl = async url => String(url).includes('bing.com')
+    ? response(rss([{ title: 'Teen arrested over robbery', url: 'https://news.example/robbery', description: 'A hacker was also mentioned in this article about a beating.' }]))
+    : response('', 404);
+  const result = await searchWeb('Mr-A-Hacker', 'quick', null, fetchImpl);
+  assert.equal(result.sources.length, 0);
+  assert.equal(result.status.outcome, 'no_relevant_sources');
+});
