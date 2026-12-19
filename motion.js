@@ -1,6 +1,6 @@
 /* Viora Motion: image-to-video with automatic fallback between providers, plus Viora Flash prompt help.
-   NVIDIA Cosmos3 Nano is the default and only provider (key: NVIDIA_VIDEO_KEY, else NVIDIA_API_KEY). Backups are opt-in: list them in MOTION_PROVIDERS
-   (for example "nvidia,fal,replicate"). When several are listed they are tried in order, only those with a key are used, and if one fails for a provider-side
+   NVIDIA Cosmos3 Nano is tried first (key: NVIDIA_VIDEO_KEY, else NVIDIA_API_KEY), then fal.ai (Wan), then Replicate (Wan 2.5). Only providers with a key are used;
+   MOTION_PROVIDERS overrides the order (for example "nvidia" for NVIDIA only). When several are listed they are tried in order, and if one fails for a provider-side
    reason (auth, outage, busy, timeout, bad result) the same job moves on to the next one; credits are only returned if every provider fails.
    A safety refusal never falls through to another provider: shopping a declined image around would defeat the screening.
    Everything that touches a credential runs here, on the server. The website only ever sees job ids, progress and the finished MP4.
@@ -28,7 +28,10 @@ const PROMPT_MIN = 3, PROMPT_MAX = 1000;
 const MAX_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_STORED_VIDEO_BYTES = 96 * 1024 * 1024;
 const PROVIDER_IDS = ['nvidia', 'fal', 'replicate'];
-const DEFAULT_PROVIDERS = ['nvidia']; // fal.ai and Replicate only run when MOTION_PROVIDERS names them
+/* NVIDIA first, then fal.ai, then Replicate. A provider only runs when its key is set, so a server with just an NVIDIA key behaves exactly as before.
+   NVIDIA's hosted Cosmos3 route answers 404 for many accounts, so a backup key (FAL_KEY is the simplest) is what keeps Motion working.
+   Set MOTION_PROVIDERS=nvidia to go back to NVIDIA only. */
+const DEFAULT_PROVIDERS = ['nvidia', 'fal', 'replicate'];
 const PROVIDER_NAMES = { nvidia: ['NVIDIA Cosmos3 Nano', 'NVIDIA'], fal: ['fal.ai', 'fal.ai'], replicate: ['Replicate', 'Replicate'] }; // [full name, short name]
 const SAFE_MODEL_PATH = /^(?!.*(?:^|\/)\.+(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/; // owner/name segments only: never ".." or ".", since the name goes into a URL path
 const FAL_DEFAULT_MODEL = 'fal-ai/wan-i2v', REPLICATE_DEFAULT_MODEL = 'wan-video/wan-2.5-i2v';
@@ -238,7 +241,12 @@ export function createMotionService({
   const dataUri = job => `data:${job.image.mime};base64,${job.image.bytes.toString('base64')}`;
   /* Keys are only ever sent to the provider's own address. A status/result link from a response is followed only if it stays under that address. */
   const under = (link, base) => (typeof link === 'string' && link.startsWith(base + '/')) ? link : '';
-  const failWith = (res, name) => { const text = Buffer.from(res.body).toString('utf8', 0, 2000); log.error?.(`motion: ${name} answered`, res.status, text.slice(0, 300).replace(/\s+/g, ' ')); return mapProviderStatus(res.status, text, name); };
+  const failWith = (res, name) => {
+    const text = Buffer.from(res.body).toString('utf8', 0, 2000);
+    log.error?.(`motion: ${name} answered`, res.status, text.slice(0, 300).replace(/\s+/g, ' '));
+    if (res.status === 404 && name === 'NVIDIA') log.error?.('motion: NVIDIA 404 = the hosted Cosmos3 route is not available to this key. Check NVIDIA_VIDEO_URL and Public API Endpoints access, or set FAL_KEY (or REPLICATE_API_TOKEN) so Motion can use a backup.');
+    return mapProviderStatus(res.status, text, name);
+  };
   const unreadable = name => new MotionError('provider_error', `${name} answered, but the result was not a playable video. Try again.`, { status: 502 });
   const sleepUntil = async (job, wait, deadline) => { await sleep(Math.min(wait, Math.max(0, deadline - Date.now())), job.ctl.signal); if (Date.now() >= deadline) throw new MotionError('timeout', 'timeout'); };
 
