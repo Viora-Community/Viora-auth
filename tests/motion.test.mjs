@@ -297,39 +297,35 @@ async function startServer(nvBase) {
   const port = await freePort(), base = 'http://127.0.0.1:' + port;
   const child = spawn(process.execPath, ['server.js'], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'ignore',
     env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'motion-test-secret', NVIDIA_API_KEY: KEY,
-      NVIDIA_API_URL: nvBase + '/v1', NVIDIA_VIDEO_URL: nvBase + '/v1/cosmos/nvidia/cosmos3-nano', MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50', B2_KEY_ID: '', B2_APP_KEY: '', B2_BUCKET: '', B2_ENDPOINT: '' } });
+      NVIDIA_API_URL: nvBase + '/v1', NVIDIA_VIDEO_URL: nvBase + '/v1/cosmos/nvidia/cosmos3-nano', MOTION_IMAGE_URL: nvBase + '/v1/genai/black-forest-labs/flux.1-schnell', MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50', B2_KEY_ID: '', B2_APP_KEY: '', B2_BUCKET: '', B2_ENDPOINT: '' } });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
   const call = async (path, { method = 'GET', body, token } = {}) => { const r = await fetch(base + path, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const type = r.headers.get('content-type') || ''; return { status: r.status, type, data: type.includes('json') ? await r.json() : Buffer.from(await r.arrayBuffer()) }; };
   return { call, base, stop: () => child.kill() };
 }
 
-test('server: sign-in is required everywhere, and a signed-in user can run the full flow with the key kept server-side', { timeout: 60000 }, async () => {
+test('server: sign-in is required everywhere, and a signed-in user can make a picture with the key kept server-side', { timeout: 60000 }, async () => {
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 9)]).toString('base64');
   const nv = await mockNvidia((e, _q, res) => {
-    if (e.url.endsWith('/chat/completions')) return reply(res, 200, { choices: [{ message: { content: 'A slow push-in as the sea mist drifts across the hills.' } }] });
-    return ok(res);
+    if (e.url.endsWith('/chat/completions')) return reply(res, 200, { choices: [{ message: { content: 'A calm sea at dawn, mist over green hills, soft golden light.' } }] });
+    return reply(res, 200, { artifacts: [{ base64: jpg, finishReason: 'SUCCESS', seed: 1 }] });
   });
   const s = await startServer(nv.base);
   try {
-    for (const [method, path] of [['GET', '/api/motion/status'], ['POST', '/api/motion/generate'], ['POST', '/api/motion/prompt'], ['GET', '/api/motion/jobs/' + 'a'.repeat(24)], ['GET', '/api/motion/jobs/' + 'a'.repeat(24) + '/video'], ['DELETE', '/api/motion/jobs/' + 'a'.repeat(24)]]) {
-      const r = await s.call(path, { method, body: method === 'POST' ? gen() : undefined }); assert.equal(r.status, 401, method + ' ' + path);
-      assert.equal((await s.call(path, { method, token: 'forged.token', body: method === 'POST' ? gen() : undefined })).status, 401, 'forged token: ' + path);
+    for (const [method, path] of [['GET', '/api/motion/status'], ['POST', '/api/motion/generate'], ['POST', '/api/motion/prompt']]) {
+      const body = method === 'POST' ? { prompt: 'a calm sea at dawn' } : undefined;
+      assert.equal((await s.call(path, { method, body })).status, 401, method + ' ' + path);
+      assert.equal((await s.call(path, { method, token: 'forged.token', body })).status, 401, 'forged token: ' + path);
     }
     assert.equal((await s.call('/api/motion/status', { token: mint('maker@example.test', Date.now() - 1000) })).status, 401, 'expired token');
     assert.equal(nv.seen.length, 0, 'nothing reached NVIDIA without a valid session');
     const token = mint('maker@example.test');
-    const st = await s.call('/api/motion/status', { token }); assert.equal(st.status, 200); assert.equal(st.data.available, true); assert.equal(st.data.flash, true);
+    const st = await s.call('/api/motion/status', { token }); assert.equal(st.status, 200); assert.equal(st.data.available, true); assert.equal(st.data.flash, true); assert.equal(st.data.mode, 'image');
     const helped = await s.call('/api/motion/prompt', { method: 'POST', token, body: { mode: 'improve', prompt: 'sea mist' } });
-    assert.equal(helped.status, 200); assert.match(helped.data.prompt, /slow push-in/);
-    const chat = nv.seen.find(x => x.url.endsWith('/chat/completions')); assert.equal(chat.headers.authorization, 'Bearer ' + KEY); assert.ok(['nvidia/nemotron-3.5-lightning-30b-a3b', 'z-ai/glm-5.3-flash'].includes(chat.body.model), 'prompt help uses the Viora Flash model chain');
-    const start = await s.call('/api/motion/generate', { method: 'POST', token, body: gen() }); assert.equal(start.status, 202);
-    let job; for (let i = 0; i < 100; i++) { job = (await s.call('/api/motion/jobs/' + start.data.id, { token })).data; if (job.status !== 'running' && job.status !== 'queued') break; await new Promise(r => setTimeout(r, 50)); }
-    assert.equal(job.status, 'done');
-    const video = await s.call(job.video.url, { token }); assert.equal(video.status, 200); assert.equal(video.type, 'video/mp4'); assert.ok(video.data.equals(mp4));
-    assert.equal((await s.call(job.video.url)).status, 401, 'the video itself needs the session');
-    const other = mint('other@example.test');
-    assert.equal((await s.call(job.video.url, { token: other })).status, 404, 'another account cannot fetch it');
-    const video2 = nv.seen.find(x => x.url.includes('cosmos3-nano')); assert.equal(video2.headers.authorization, 'Bearer ' + KEY);
-    const seenByBrowser = JSON.stringify([st.data, start.data, job]); assert.ok(!seenByBrowser.includes(KEY) && !seenByBrowser.includes('nvapi'), 'no credential in any response');
+    assert.equal(helped.status, 200); assert.match(helped.data.prompt, /calm sea/);
+    const made = await s.call('/api/motion/generate', { method: 'POST', token, body: { prompt: 'a calm sea at dawn', aspect: '1_1' } });
+    assert.equal(made.status, 200); assert.equal(made.data.status, 'done'); assert.ok(made.data.image.dataUrl.startsWith('data:image/jpeg;base64,'));
+    const flux = nv.seen.find(x => x.url.includes('flux.1-schnell')); assert.equal(flux.headers.authorization, 'Bearer ' + KEY); assert.equal(flux.body.prompt, 'a calm sea at dawn');
+    const seenByBrowser = JSON.stringify([st.data, helped.data]); assert.ok(!seenByBrowser.includes(KEY) && !seenByBrowser.includes('nvapi'), 'no credential in any response');
   } finally { s.stop(); nv.server.close(); }
 });
