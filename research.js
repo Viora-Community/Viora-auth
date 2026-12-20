@@ -2,6 +2,9 @@ export const researchMode = value => value === 'deep' ? 'deep' : 'quick';
 
 const explicitResearch = /\b(?:(?:search|check|browse|scan|google|look on|go on|go to) (?:the )?(?:internet|web|online)|check online|search online|look (?:it|this|that|them) up|google (?:it|this|that)|search for|look up|browse (?:the )?(?:internet|web)|on the (?:internet|web)|find (?:websites|sources|articles|studies|papers)|fact[- ]?check|cross[- ]?check|research (?:this|the|a|an|about)|with citations|cite (?:your )?sources)\b/i;
 const freshInformation = /\b(?:latest|most recent|current(?:ly)?|right now|today|tonight|this week|this month|this year|recent(?:ly)?|news|price|pricing|cost|in stock|availability|weather|forecast|exchange rate|tax rate|release notes|version|schedule|score|standings|election|outage|opening hours|travel restriction|security advisory|202[4-9])\b/i;
+/* Shopping and sale events change by the hour and a model cannot know them: "best deals in Amazon's Super Sunday sale" must be searched, not answered
+   from memory. Narrow on purpose: a named sale event, "best/available/ongoing ... deals", or deals at a named store. "Write a sale email" is not matched. */
+const shoppingFresh = /\b(?:black friday|cyber monday|prime day|prime big deal days?|super sunday|boxing day|deal of the day|lightning deals?|promo codes?|coupon codes?|clearance sale)\b|\b(?:best|top|good|great|cheapest|biggest|available|ongoing|live|upcoming|current)\b[^.?!]{0,40}\b(?:deals?|sales?|discounts?|offers?|coupons?)\b|\b(?:deals?|sales?|discounts?|coupons?)\b[^.?!]{0,30}\b(?:on|at|in|from)\s+(?:amazon|walmart|target|best buy|ebay|aliexpress|temu|costco|ikea|nike|apple|newegg|steam)\b/i;
 const pageReference = /\b(?:this|that|attached|above|the)\s+(?:report|document|file|page|article|source|website)\b|\b(?:in|from|on)\s+(?:it|this|that)\b/i;
 /* A message that only tells Viora to search ("Check the internet", "search online", "look it up") carries no topic of its own. */
 const bareSearchCommand = /^\s*(?:(?:please|can you|could you|pls|now|ok(?:ay)?,?|then|just)\s+)*(?:(?:search|check|browse|scan|google|look(?: on)?|go (?:on|to)|try)\s+(?:the\s+)?(?:internet|web|online|google)|(?:check|search|look)\s+(?:it|this|that|again)(?:\s+(?:up|online))?|look (?:it|this|that) up|google (?:it|this|that))(?:\s+(?:again|for (?:me|it)|please|pls|now))*\s*[.!?]*\s*$/i;
@@ -24,7 +27,7 @@ export function heuristicResearchDecision(messages, {
   if (assistant === 'humanize') return { decision: 'direct', query: '' };
   if (clientHint || explicitResearch.test(query) || task === 'research') return { decision: 'search', query: '' };
   if (hasPage && pageReference.test(query)) return { decision: 'model', query: '' };
-  if (freshInformation.test(query)) return { decision: 'search', query: '' };
+  if (freshInformation.test(query) || shoppingFresh.test(query)) return { decision: 'search', query: '' };
   if (!query || simpleRequest.test(query) || knownTask.test(query) || arithmeticQuestion.test(query)) return { decision: 'direct', query: '' };
   if (/\b(?:book|novel|chapter|contents|author|writer|synopsis|plot)\b/i.test(query)) return { decision: 'model', query: '' };
   if (['fix', 'improve', 'rewrite', 'shorten', 'expand', 'simplify', 'tone', 'restructure', 'edit', 'continue', 'build'].includes(task)) {
