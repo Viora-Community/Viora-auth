@@ -108,6 +108,12 @@ const modelHealth = new Map();
 const modelUp = m => (modelHealth.get(m)?.until || 0) <= Date.now();
 const modelOk = m => { modelHealth.delete(m); };
 const modelFail = (m, status) => { const e = modelHealth.get(m) || { fails: 0, until: 0 }; e.fails++; if (e.fails >= 3) e.until = Date.now() + (status === 429 ? 20000 : 60000); modelHealth.set(m, e); };
+/* Speed: Viora Flash's models can "think" silently before the first word. Ordinary Flash answers switch that off so the first word
+   arrives sooner (Think mode, images, audio and video are untouched). FLASH_THINKING=on restores the old behaviour. A model that rejects
+   the setting is remembered and asked again without it, so this can never make a request fail. */
+const FLASH_FAST = process.env.FLASH_THINKING !== 'on';
+const noThinkRejected = new Set();
+const quickKwargs = model => (FLASH_FAST && !noThinkRejected.has(model) ? { chat_template_kwargs: { enable_thinking: false } } : {});
 /* The same message submitted twice within a few seconds (double tap, double submit) is answered once. */
 const inflightChats = new Map();
 const hits = new Map();
@@ -2373,21 +2379,30 @@ async function chat(req, res, user) {
         videoRequested || audioRequested || visionRequested ? 45000 : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
       );
       let attempt;
+      const multimodal = videoRequested || audioRequested || visionRequested;
+      const quick = b.assistant === 'flash' && !thinkPlan.applied && !multimodal && ASSIST.flash.chain.includes(model) && !!quickKwargs(model).chat_template_kwargs;
+      const send = withQuick => fetch(`${NV}/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'system', content: sys }, ...msgs],
+          temperature: Number.isFinite(b.temperature) ? Math.max(0, Math.min(2, b.temperature)) : thinkTemperature(a.t, thinkPlan.applied),
+          max_tokens: levelTokens,
+          ...(multimodal ? { chat_template_kwargs: { enable_thinking: false } } : withQuick ? quickKwargs(model) : {}),
+          ...(videoRequested ? { mm_processor_kwargs: { use_audio_in_video: true } } : {}),
+          stream: true
+        }),
+        signal: AbortSignal.any([providerCtl.signal, requestCtl.signal])
+      });
       try {
-        attempt = await fetch(`${NV}/chat/completions`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'system', content: sys }, ...msgs],
-            temperature: Number.isFinite(b.temperature) ? Math.max(0, Math.min(2, b.temperature)) : thinkTemperature(a.t, thinkPlan.applied),
-            max_tokens: levelTokens,
-            ...(videoRequested || audioRequested || visionRequested ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-            ...(videoRequested ? { mm_processor_kwargs: { use_audio_in_video: true } } : {}),
-            stream: true
-          }),
-          signal: AbortSignal.any([providerCtl.signal, requestCtl.signal])
-        });
+        attempt = await send(quick);
+        if (quick && attempt.status === 400) {
+          noThinkRejected.add(model);
+          console.warn(`[flash] ${model} rejected the no-thinking setting; asking again without it`);
+          await attempt.body?.cancel().catch(() => {});
+          attempt = await send(false);
+        }
       } finally {
         clearTimeout(providerTimer);
       }
@@ -2622,9 +2637,10 @@ async function flashComplete(messages, { vision = false, maxTokens = 400, temper
       try {
         const r = await fetch(`${NV}/chat/completions`, {
           method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: maxTokens, stream: false, ...(withVision ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+          body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: maxTokens, stream: false, ...(withVision ? { chat_template_kwargs: { enable_thinking: false } } : quickKwargs(model)) }),
           signal: AbortSignal.timeout(withVision ? 40000 : 20000)
         });
+        if (r.status === 400 && !withVision && quickKwargs(model).chat_template_kwargs) { noThinkRejected.add(model); console.warn('[flash]', model, 'rejected the no-thinking setting'); continue; }
         if (!r.ok) { console.warn('[flash]', model, 'answered', r.status); modelFail(model, r.status); continue; }
         const text = (await r.json())?.choices?.[0]?.message?.content;
         if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
