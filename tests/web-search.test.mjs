@@ -278,3 +278,22 @@ test('deep research runs its focused queries at the same time and Tavily is aske
   assert.ok(calls.every(call => call.topic === 'news'), 'news questions ask Tavily for the news topic');
   assert.ok(peak >= 2, 'queries overlap in time instead of running one by one');
 });
+
+test('Wikipedia keyless search supplies sources when the scraped engines return nothing', async () => {
+  const saved = { t: process.env.TAVILY_API_KEY, b: process.env.BRAVE_SEARCH_API_KEY };
+  delete process.env.TAVILY_API_KEY; delete process.env.BRAVE_SEARCH_API_KEY;
+  try {
+    const fake = async url => {
+      if (String(url).includes('wikipedia.org')) return new Response(JSON.stringify({ query: { search: [
+        { title: 'Raspberry Pi', snippet: 'The <span class="searchmatch">Raspberry</span> Pi is a series of small single-board computers', timestamp: '2026-11-01T00:00:00Z' },
+        { title: 'Raspberry Pi OS', snippet: 'Raspberry Pi OS is a Debian-based operating system for the Raspberry Pi', timestamp: '2026-10-01T00:00:00Z' }] } }), { status: 200 });
+      throw new Error('blocked');
+    };
+    const result = await searchWeb('what is a Raspberry Pi single-board computer', 'quick', null, fake);
+    assert.ok(result.sources.length >= 1);
+    assert.ok(result.sources.every(s => s.url.startsWith('https://en.wikipedia.org/wiki/')));
+    assert.equal(result.status.providerSucceeded, true);
+  } finally {
+    if (saved.t) process.env.TAVILY_API_KEY = saved.t; if (saved.b) process.env.BRAVE_SEARCH_API_KEY = saved.b;
+  }
+});

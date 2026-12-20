@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildResearchQueries, contextualResearchQuery, extractBookTitle, heuristicResearchDecision, rankResearchSources, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer, sourceRecencyScore, sourceType } from '../research.js';
 
-test('research need is decided from the request, not the selected assistant', () => {
+test('research need is decided from the request for Flash and Math; Pro Search always searches', () => {
   for (const assistant of ['flash', 'search', 'math']) {
-    assert.equal(heuristicResearchDecision([{ role: 'user', content: 'Explain photosynthesis' }], { assistant, task: 'explain' }).decision, 'direct', assistant);
-    assert.equal(heuristicResearchDecision([{ role: 'user', content: 'Who wrote Fancy Bear Goes Phishing?' }], { assistant }).decision, 'model', assistant);
+    assert.equal(heuristicResearchDecision([{ role: 'user', content: 'Explain photosynthesis' }], { assistant, task: 'explain' }).decision, assistant === 'search' ? 'search' : 'direct', assistant);
+    assert.equal(heuristicResearchDecision([{ role: 'user', content: 'Who wrote Fancy Bear Goes Phishing?' }], { assistant }).decision, assistant === 'search' ? 'search' : 'model', assistant);
     assert.equal(heuristicResearchDecision([{ role: 'user', content: 'What is the latest AI regulation news?' }], { assistant }).decision, 'search', assistant);
     assert.equal(heuristicResearchDecision([{ role: 'user', content: 'Search the internet for the contents of Fancy Bear Goes Phishing.' }], { assistant }).decision, 'search', assistant);
   }
@@ -224,4 +224,12 @@ test('a source returned by several searches outranks an equally scored single-se
     { url: 'https://two.example/b', title: 'B again', relevanceScore: 9 }
   ], 5);
   assert.equal(ranked[0].url, 'https://two.example/b');
+});
+
+test('Pro Search always searches for a real question, but not for a greeting', () => {
+  const ask = (text, assistant) => heuristicResearchDecision([{ role: 'user', content: text }], { assistant, enabled: true, task: 'explain' });
+  assert.equal(ask('Explain how the Roman Republic fell', 'search').decision, 'search');
+  assert.equal(ask('How do vaccines work?', 'search').decision, 'search');
+  assert.equal(ask('Explain how the Roman Republic fell', 'flash').decision, 'direct');
+  assert.equal(ask('hi', 'search').decision, 'direct');
 });

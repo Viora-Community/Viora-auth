@@ -26,6 +26,8 @@ export function heuristicResearchDecision(messages, {
   if (!enabled) return { decision: 'disabled', query: '' };
   if (assistant === 'humanize') return { decision: 'direct', query: '' };
   if (clientHint || explicitResearch.test(query) || task === 'research') return { decision: 'search', query: '' };
+  /* Pro Search exists to search: a real question always gets sources. Only a greeting or an empty message is answered directly. */
+  if (assistant === 'search' && query && !simpleRequest.test(query)) return { decision: 'search', query: '' };
   if (hasPage && pageReference.test(query)) return { decision: 'model', query: '' };
   if (freshInformation.test(query) || shoppingFresh.test(query)) return { decision: 'search', query: '' };
   if (!query || simpleRequest.test(query) || knownTask.test(query) || arithmeticQuestion.test(query)) return { decision: 'direct', query: '' };
