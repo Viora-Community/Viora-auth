@@ -74,6 +74,19 @@ function parseRss(xml) {
   return items;
 }
 
+function parseWikipedia(body) {
+  let data;
+  try { data = JSON.parse(body || '{}'); } catch { return []; }
+  const rows = Array.isArray(data?.query?.search) ? data.query.search : [];
+  return rows.map(row => ({
+    title: String(row?.title || ''),
+    url: row?.title ? `https://en.wikipedia.org/wiki/${encodeURIComponent(String(row.title).replace(/ /g, '_'))}` : '',
+    snippet: plainText(row?.snippet || ''),
+    publisher: 'Wikipedia',
+    publishedAt: row?.timestamp || ''
+  })).filter(item => item.title && item.url && item.snippet);
+}
+
 function parseGoogleBooks(xml, title) {
   const wanted = normalizeTitle(title);
   const sources = [];
@@ -369,6 +382,11 @@ export async function searchWeb(query, mode = 'quick', requestSignal = null, fet
       }
       if (intent === 'news') {
         providers.push(get('Google News', `https://news.google.com/rss/search?q=${encodeURIComponent(searchQuery)}&hl=en-US&gl=US&ceid=US:en`).then(parseRss));
+      }
+      /* Wikipedia's own search API needs no key and is not blocked for servers, so a question about a person, place,
+         product or concept still gets real sources when the scraped engines below fail or return nothing. */
+      if (intent !== 'news') {
+        providers.push(get('Wikipedia', `https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=6&srprop=snippet%7Ctimestamp&srsearch=${encodeURIComponent(String(searchQuery).slice(0, 300))}`, 4000).then(parseWikipedia));
       }
       providers.push(get('Bing RSS', `https://www.bing.com/search?format=rss&q=${encodeURIComponent(searchQuery)}`).then(parseRss));
       const batches = await Promise.all(providers);
