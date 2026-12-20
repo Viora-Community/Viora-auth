@@ -164,6 +164,17 @@ Admin account search, role changes, suspension/reactivation, current-process req
 
 The dashboard reports conversation totals, uploaded-file totals, provider connectivity, billing cost, historical request charts, and runtime feature toggles as unavailable because the current services do not provide those data or controls. Provider-key indicators show only whether a server key is configured and never return the secret.
 
+## Image search (`images.js`)
+
+Viora shows real pictures inline when a picture would help ("Show me a Raspberry Pi 5", "What does the Eiffel Tower look like?"), and skips the search for things like "What is 2 + 2?".
+
+- Provider: Brave Image Search (uses the existing `BRAVE_SEARCH_API_KEY`), with Wikimedia Commons (keyless, licence and artist shown) as the fallback. Google Custom Search is not used: it is closed to new customers.
+- Pictures are only ever sent to the browser as proxied thumbnails from allow-listed hosts. Original image addresses and the API key never reach the page. Nothing is scraped.
+- Limits: 20 searches per minute per user, a daily cap, a short in-memory cache (never stored on disk, per Brave's terms) and a circuit breaker after repeated provider failures.
+- If a search fails the chat says so; it never pretends pictures were found.
+- Env: `BRAVE_SEARCH_API_KEY` (optional; without it only Commons is used), `IMAGE_SEARCH_DAILY_LIMIT` (default 500), `IMAGE_CACHE_TTL_MS` (default 10 min, max 30 min), `IMAGE_USER_AGENT`.
+- Route: `POST /api/images` `{ query }` (signed-in users).
+
 ## Voice transcription (`transcribe.js`)
 
 Audio is handled in memory for one request: it is never written to disk, never logged and never stored. Before any audio goes to a provider the server checks the size (413), that it is long enough to hold speech (400), the declared content type (415) and the real container from the file's magic bytes (415), then applies a per-account limit of 20 recordings a minute (429) and at most 2 transcriptions at once per account (503). A recording the model itself marks as non-speech comes back as `empty: true` instead of an invented sentence.
