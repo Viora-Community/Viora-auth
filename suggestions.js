@@ -103,7 +103,12 @@ export const HEADLINE_FEEDS = [
   { name: 'entertainment', url: NEWS('ENTERTAINMENT'), take: 3 },
   { name: 'science', url: NEWS('SCIENCE'), take: 2 },
   { name: 'sports', url: NEWS('SPORTS'), take: 2 },
-  { name: 'business', url: NEWS('BUSINESS'), take: 2 }
+  { name: 'business', url: NEWS('BUSINESS'), take: 2 },
+  /* Google often refuses cloud-hosted servers, so independent publishers are listed too: one blocked provider must not leave the app with no topics. */
+  { name: 'bbc', url: 'https://feeds.bbci.co.uk/news/rss.xml', take: 4 },
+  { name: 'bbc-tech', url: 'https://feeds.bbci.co.uk/news/technology/rss.xml', take: 2 },
+  { name: 'npr', url: 'https://feeds.npr.org/1001/rss.xml', take: 3 },
+  { name: 'guardian', url: 'https://www.theguardian.com/world/rss', take: 2 }
 ];
 
 const decode = text => String(text || '')
@@ -134,13 +139,15 @@ export function parseHeadlines(xml) {
 }
 
 /** Today's headlines as plain lines for the model. Feeds that fail are skipped; an empty list means none could be reached. */
-export async function fetchHeadlineLines({ fetchImpl = globalThis.fetch, feeds = HEADLINE_FEEDS, limit = 18 } = {}) {
+export async function fetchHeadlineLines({ fetchImpl = globalThis.fetch, feeds = HEADLINE_FEEDS, limit = 18, onFeed = () => {} } = {}) {
   const pages = await Promise.all(feeds.map(async feed => {
     try {
       const response = await fetchImpl(feed.url, { signal: AbortSignal.timeout(FEED_TIMEOUT_MS), headers: { 'User-Agent': 'Mozilla/5.0 (compatible; VioraSearch/1.0)', Accept: 'application/rss+xml,application/xml,text/xml;q=0.9,*/*;q=0.8' } });
-      if (!response.ok) return [];
-      return parseHeadlines((await response.text()).slice(0, 800000)).slice(0, feed.take);
-    } catch { return []; }
+      if (!response.ok) { onFeed(feed.name, 0, 'HTTP ' + response.status); return []; }
+      const found = parseHeadlines((await response.text()).slice(0, 800000)).slice(0, feed.take);
+      onFeed(feed.name, found.length, found.length ? '' : 'no items');
+      return found;
+    } catch (error) { onFeed(feed.name, 0, error?.name === 'TimeoutError' ? 'timeout' : String(error?.cause?.code || error?.message || 'failed').slice(0, 40)); return []; }
   }));
   const seen = new Set(), lines = [];
   const longest = Math.max(0, ...pages.map(page => page.length));
@@ -200,17 +207,37 @@ export function createStarterService({ search, complete, fetchImpl = globalThis.
     return lines;
   }
 
+  /* Why the last build did or did not get topics, in plain words for /admin. Facts only: counts and error names the code saw. */
+  let diag = {};
+  const reasonOf = d => {
+    const feeds = Object.entries(d.feeds || {}).map(([name, f]) => `${name} ${f.count}${f.error ? ' (' + f.error + ')' : ''}`).join(', ');
+    const parts = [];
+    if (feeds) parts.push('News feeds: ' + feeds + '.');
+    if (d.headlines != null) parts.push(`${d.headlines} headlines from feeds.`);
+    if (d.searchLines != null) parts.push(`Web search gave ${d.searchLines} lines.`);
+    if (d.modelError) parts.push('The writing model failed: ' + d.modelError + '.');
+    else if (d.modelWrote != null) parts.push(`The model wrote ${d.modelWrote} usable question${d.modelWrote === 1 ? '' : 's'}${d.modelRawChars === 0 ? ' (empty answer)' : ''}.`);
+    if (d.timedOut) parts.push('The build ran out of time.');
+    return parts.join(' ');
+  };
+
   async function trendingFromWeb() {
-    let lines = await fetchHeadlineLines({ fetchImpl }).catch(() => []);
-    if (lines.length < 3) { log('starters: live feeds gave', lines.length, 'headlines, trying web search'); lines = await searchLines(); }
+    let lines = await fetchHeadlineLines({ fetchImpl, onFeed: (name, count, error) => { (diag.feeds ||= {})[name] = { count, error }; } }).catch(() => []);
+    diag.headlines = lines.length;
+    if (lines.length < 3) { log('starters: live feeds gave', lines.length, 'headlines, trying web search'); lines = await searchLines(); diag.searchLines = lines.length; }
     if (lines.length < 3) return [];
     const before = (cache?.prompts || []).filter(p => p.kind === 'trending').map(p => `- ${p.text}`);
     const avoid = before.length ? `\n\n<avoid>\nThese questions were shown last time. Pick other topics.\n${before.join('\n')}\n</avoid>` : '';
-    const raw = await complete([
-      { role: 'system', content: STARTER_SYSTEM },
-      { role: 'user', content: `<headlines>\n${lines.join('\n')}\n</headlines>${avoid}\n\nReturn the JSON array now.` }
-    ], { maxTokens: 600, temperature: 0.8 });
-    const fresh = parseSuggestions(raw, { max: 8, maxLen: 75 });
+    let raw;
+    try {
+      raw = await complete([
+        { role: 'system', content: STARTER_SYSTEM },
+        { role: 'user', content: `<headlines>\n${lines.join('\n')}\n</headlines>${avoid}\n\nReturn the JSON array now.` }
+      ], { maxTokens: 600, temperature: 0.8 });
+    } catch (error) { diag.modelError = String(error?.message || error).slice(0, 80); throw error; }
+    diag.modelRawChars = String(raw || '').length;
+    const fresh = parseSuggestions(raw, { max: 8, maxLen: 90 });   // asked for under 75; a slightly longer question is still a good one (the app shows up to 90)
+    diag.modelWrote = fresh.length;
     const previous = before.map(line => line.slice(2));
     const novel = fresh.filter(text => !previous.some(old => similar(text, old)));
     return (novel.length >= 2 ? novel : fresh).slice(0, 4);
@@ -220,7 +247,8 @@ export function createStarterService({ search, complete, fetchImpl = globalThis.
     const at = now();
     const timeout = new Promise((_, no) => setTimeout(() => no(new Error('timeout')), BUILD_TIMEOUT_MS).unref?.());
     let trending = [];
-    try { trending = await Promise.race([trendingFromWeb(), timeout]); } catch (error) { log('starters: trending failed', error?.message || error); }
+    diag = {};
+    try { trending = await Promise.race([trendingFromWeb(), timeout]); } catch (error) { if (error?.message === 'timeout') diag.timedOut = true; log('starters: trending failed', error?.message || error); }
     if (trending.length < 2) return fallback(at);
     const help = pickEvergreen(at, ttlMs, 2);
     const prompts = [...trending.map(text => ({ text, kind: 'trending' })), ...help.map(text => ({ text, kind: 'help' }))].slice(0, 6);
@@ -229,7 +257,7 @@ export function createStarterService({ search, complete, fetchImpl = globalThis.
 
   /* A failed rebuild must not replace a good set of real topics with the evergreen list: keep the old topics and try again soon. */
   const refresh = () => inflight || (inflight = build().then(result => {
-    lastBuild = { at: result.generatedAt, ok: result.source === 'live', source: result.source };
+    lastBuild = { at: result.generatedAt, ok: result.source === 'live', source: result.source, reason: reasonOf(diag) };
     if (result.source === 'live') {
       history.unshift({ generatedAt: result.generatedAt, prompts: result.prompts.map(p => ({ text: p.text, kind: p.kind })) });
       history.length = Math.min(history.length, HISTORY_KEEP);

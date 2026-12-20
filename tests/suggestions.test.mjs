@@ -181,7 +181,33 @@ test('starters are rewritten every two hours and /admin can see the current set,
   assert.equal(status.history.length, 2, 'each live set is remembered, newest first');
   assert.equal(status.history[0].generatedAt, second.generatedAt);
   assert.equal(status.history[1].generatedAt, first.generatedAt);
-  assert.deepEqual(status.lastBuild, { at: second.generatedAt, ok: true, source: 'live' });
+  assert.deepEqual({ ...status.lastBuild, reason: undefined }, { at: second.generatedAt, ok: true, source: 'live', reason: undefined });
+  assert.match(status.lastBuild.reason, /headlines|Web search/);
+});
+
+test('when nothing can be reached the last build says why, in plain words', async () => {
+  let clock = 30_000_000_000_000;
+  const blocked = async () => ({ ok: false, status: 403, text: async () => '' });
+  const svc = createStarterService({ now: () => clock, fetchImpl: blocked, search: async () => ({ sources: [] }), complete: async () => '[]' });
+  const set = await svc.refresh();
+  assert.equal(set.source, 'fallback');
+  const { lastBuild } = svc.status();
+  assert.equal(lastBuild.ok, false);
+  assert.match(lastBuild.reason, /bbc 0 \(HTTP 403\)/);
+  assert.match(lastBuild.reason, /Web search gave 0 lines/);
+});
+
+test('a model that fails to write is reported, and slightly longer questions are kept', async () => {
+  let clock = 31_000_000_000_000;
+  const svc = createStarterService({ now: () => clock, fetchImpl: offline, search: async () => results, complete: async () => { throw new Error('HTTP 500 from provider'); } });
+  await svc.refresh();
+  assert.match(svc.status().lastBuild.reason, /writing model failed: HTTP 500/);
+  const long = 'Why is the rocket launch lighting up the whole night sky for everyone everywhere today?';
+  assert.ok(long.length > 75 && long.length <= 90);
+  const ok = createStarterService({ now: () => clock, fetchImpl: offline, search: async () => results, complete: async () => JSON.stringify([long, 'What is in the new phone leak?']) });
+  const made = await ok.refresh();
+  assert.equal(made.source, 'live');
+  assert.ok(made.prompts.some(p => p.text === long));
 });
 
 test('follow-ups try once more when the first answer is empty', async () => {
