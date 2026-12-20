@@ -1543,6 +1543,22 @@ async function handleAdmin(req, res, u) {
       return json(res, 503, { error: 'The points could not be saved.' });
     }
   }
+  if (path === '/api/admin/starters') {
+    if (req.method !== 'GET') return json(res, 405, { error: 'Use GET.' });
+    return json(res, 200, { ok: true, ...starterService.status() });
+  }
+  if (path === '/api/admin/starters/refresh') {
+    if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
+    if (limited('admin-starters-refresh', 6)) return json(res, 429, { error: 'Wait a minute before writing new questions again.' });
+    try {
+      const set = await starterService.refresh();
+      await writeAdminAudit(actor, 'starters_refreshed', 'starters', set.source === 'live' ? 'success' : 'failure', { source: set.source, count: set.prompts.length });
+      return json(res, 200, { ok: set.source === 'live', ...starterService.status() });
+    } catch {
+      await writeAdminAudit(actor, 'starters_refreshed', 'starters', 'failure', {}).catch(() => {});
+      return json(res, 502, { error: 'Viora could not write new questions right now.', ...starterService.status() });
+    }
+  }
   if (path === '/api/admin/rewards/config') {
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
@@ -3015,7 +3031,7 @@ http.createServer(async (req, res) => {
     }
 
     // This account's credits: balance, allowance, reset time, costs and recent usage. Read-only: nothing here can change a balance.
-    // Starter prompts for an empty chat (rebuilt every five hours) and follow-up questions written for one conversation.
+    // Starter prompts for an empty chat (rebuilt every two hours) and follow-up questions written for one conversation.
     if (u.pathname === '/api/starters') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });

@@ -1,11 +1,12 @@
 /* Follow-up questions and new-chat starter prompts, both written by Viora.
    - Follow-ups: after a reply, Viora proposes three questions the person is likely to ask next, from that conversation only.
    - Starters: what the person sees on an empty chat. A few evergreen "help me" prompts plus things people are talking about online
-     right now (today's real headlines and trending searches, then turned into questions). They are rebuilt every five hours and
+     right now (today's real headlines and trending searches, then turned into questions). They are rebuilt every two hours and
      never repeat the topics of the set before them.
    Everything the model reads (chat text, web results) is data, and everything it returns is validated before it reaches a person. */
 
-export const STARTER_TTL_MS = 5 * 60 * 60 * 1000;   // new starters every 5 hours
+export const STARTER_TTL_MS = 2 * 60 * 60 * 1000;   // new starters every 2 hours
+const HISTORY_KEEP = 12;                              // the last sets are kept in memory only (never written to storage) so /admin can show them
 const RETRY_MS = 10 * 60 * 1000;                      // after a failed build, try again soon and show the evergreen set meanwhile
 const BUILD_TIMEOUT_MS = 30000;
 const STALE_WAIT_MS = 6000;                           // a person who opens the app after the window ended waits this long for the new set, no longer
@@ -178,6 +179,8 @@ export function pickEvergreen(at, ttlMs = STARTER_TTL_MS, count = 2) {
  */
 export function createStarterService({ search, complete, fetchImpl = globalThis.fetch, now = Date.now, ttlMs = STARTER_TTL_MS, staleWaitMs = STALE_WAIT_MS, log = () => {} }) {
   let cache = null, inflight = null, timer = null;
+  const history = [];                                   // newest first; live sets only
+  let lastBuild = null;                                 // { at, ok, source, error } of the most recent attempt
 
   const fallback = at => ({
     prompts: pickEvergreen(at, ttlMs, 6).map(text => ({ text, kind: 'help' })),
@@ -226,8 +229,16 @@ export function createStarterService({ search, complete, fetchImpl = globalThis.
 
   /* A failed rebuild must not replace a good set of real topics with the evergreen list: keep the old topics and try again soon. */
   const refresh = () => inflight || (inflight = build().then(result => {
+    lastBuild = { at: result.generatedAt, ok: result.source === 'live', source: result.source };
+    if (result.source === 'live') {
+      history.unshift({ generatedAt: result.generatedAt, prompts: result.prompts.map(p => ({ text: p.text, kind: p.kind })) });
+      history.length = Math.min(history.length, HISTORY_KEEP);
+    }
     cache = result.source === 'fallback' && cache?.source === 'live' ? { ...cache, refreshAt: result.refreshAt } : result;
     return cache;
+  }).catch(error => {
+    lastBuild = { at: now(), ok: false, source: 'error', error: String(error?.message || error).slice(0, 200) };
+    throw error;
   }).finally(() => { inflight = null; }));
 
   return {
@@ -250,6 +261,10 @@ export function createStarterService({ search, complete, fetchImpl = globalThis.
       timer.unref?.();
       return () => clearInterval(timer);
     },
-    peek: () => cache
+    peek: () => cache,
+    /** What /admin shows: the set people see now, when the next one is due, whether a build is running, and the last few sets. */
+    status() {
+      return { current: cache, history: history.slice(), lastBuild, building: !!inflight, ttlMs, now: now() };
+    }
   };
 }
