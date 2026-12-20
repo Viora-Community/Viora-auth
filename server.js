@@ -2796,23 +2796,43 @@ async function pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, i
 }
 
 /* ---------- Deep Research and Notebooks (see deep-research.js) ---------- */
-async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null } = {}) {
+async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null, fast = false } = {}) {
   const key = process.env.NVIDIA_SEARCH_KEY || process.env.NVIDIA_API_KEY;
   if (!key) throw new ResearchError(503, 'not_configured', 'Deep Research is not configured on the server.');
-  let last = 'The AI provider is unavailable.';
-  for (const model of (ASSIST.search?.chain || ASSIST.flash.chain)) {
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 60000);
+  /* `fast` is for short, interactive calls (the plan the person is waiting on). The big 550B model can take minutes to answer without
+     streaming, and three of them in a row outlast the host's ~100 s request limit, so a plan uses the quick models first with thinking
+     off, a short per-model timeout and one overall deadline. Background job steps keep the long per-model timeout. */
+  const chain = fast ? [...new Set([...ASSIST.flash.chain, ...(ASSIST.search?.chain || [])])] : (ASSIST.search?.chain || ASSIST.flash.chain);
+  const perModelMs = fast ? 25000 : 60000, deadline = fast ? Date.now() + 70000 : Infinity;
+  const live = chain.filter(modelUp);
+  let last = 'The AI provider is unavailable.', timedOut = false, tried = 0;
+  for (const model of live.length ? live : chain.slice(0, 1)) {
+    const remaining = deadline - Date.now();
+    if (remaining < 5000) break;
+    tried++;
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), Math.min(perModelMs, remaining));
     const forward = () => controller.abort();
     if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', forward, { once: true });
     try {
-      const response = await fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: maxTokens, ...(wantJson ? { response_format: { type: 'json_object' } } : {}), stream: false }), signal: controller.signal });
-      if (!response.ok) { last = `Provider returned HTTP ${response.status}.`; continue; }
-      const text = (await response.json()).choices?.[0]?.message?.content;
-      if (text) return String(text);
-    } catch (error) { if (signal?.aborted) throw signal.reason || error; last = 'The AI provider timed out.'; }
+      const ask = withQuick => fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: maxTokens, ...(wantJson ? { response_format: { type: 'json_object' } } : {}), ...(withQuick ? quickKwargs(model) : {}), stream: false }), signal: controller.signal });
+      let response = await ask(fast);
+      if (fast && response.status === 400 && quickKwargs(model).chat_template_kwargs) { noThinkRejected.add(model); response = await ask(false); }
+      if (!response.ok) { last = `The AI provider returned HTTP ${response.status}.`; console.warn('[research]', model, 'answered', response.status); modelFail(model, response.status); continue; }
+      const raw = (await response.json()).choices?.[0]?.message?.content;
+      const text = (typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
+      if (text) { modelOk(model); return text; }
+      last = 'The AI provider returned an empty answer.'; modelFail(model, 200);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason || error;
+      const slow = controller.signal.aborted;
+      if (slow) timedOut = true;
+      last = slow ? 'The AI provider timed out.' : 'The AI provider could not complete the request.';
+      console.warn('[research]', model, slow ? 'timed out' : 'failed: ' + (error?.name || 'error')); modelFail(model, 0);
+    }
     finally { clearTimeout(timeout); signal?.removeEventListener('abort', forward); }
   }
-  throw new ResearchError(502, 'provider_failed', last);
+  if (!tried && fast) last = 'The AI provider timed out.';
+  throw new ResearchError(502, 'provider_failed', timedOut && last !== 'The AI provider timed out.' ? 'The AI provider was slow or unavailable. Please try again.' : last);
 }
 const researchService = createResearchService({
   store: { getJson, putJson, deleteObject, list: async prefix => { const keys = []; let token = ''; do { const page = await listKeys(prefix, token, 1000); keys.push(...(page.keys || [])); token = page.truncated ? page.nextToken || '' : ''; } while (token && keys.length < 5000); return keys; } },

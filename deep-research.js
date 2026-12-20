@@ -149,7 +149,7 @@ export function createResearchService({
     const text = await llm([
       { role: 'system', content: SYSTEM_RULES + ' Write a concise research plan in plain text with: 1) Objective, 2) Research questions (numbered, 4-8, each answerable from web sources), 3) Source priorities, 4) Report outline. Do not claim any research has been done yet.' },
       { role: 'user', content: JSON.stringify(brief) }
-    ], { maxTokens: 1400 });
+    ], { maxTokens: 1400, fast: true });
     const plan = clean(typeof text === 'string' ? text : text?.plan, L.maxPlan);
     if (!plan) throw new ResearchError(502, 'plan_failed', 'A research plan could not be generated. Try again.');
     return { plan };
