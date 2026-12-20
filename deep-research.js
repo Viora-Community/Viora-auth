@@ -147,7 +147,7 @@ export function createResearchService({
     if (topic.length < 6) throw new ResearchError(400, 'topic_required', 'Write a research question of at least a few words.');
     const brief = { topic, instructions: clean(instructions, L.maxInstructions), preferredStructure: clean(structure, 1500), sourcePreferences: clean(sourcePreferences, 1500) };
     const text = await llm([
-      { role: 'system', content: SYSTEM_RULES + ' Write a concise research plan in plain text with: 1) Objective, 2) Research questions (numbered, 4-8, each answerable from web sources), 3) Source priorities, 4) Report outline. Do not claim any research has been done yet.' },
+      { role: 'system', content: SYSTEM_RULES + ' Write a concise research plan in clean Markdown, using exactly this format: a "## Objective" heading followed by one or two sentences; a "## Research questions" heading followed by a numbered list ("1. ", "2. ", ...) of 4-8 complete questions ending in "?", each answerable from web sources; a "## Source priorities" heading followed by a short bulleted list of source types (not questions); a "## Report outline" heading followed by a numbered list of section titles. No title line, no preamble, no closing remarks. Do not claim any research has been done yet.' },
       { role: 'user', content: JSON.stringify(brief) }
     ], { maxTokens: 1400, fast: true });
     const plan = clean(typeof text === 'string' ? text : text?.plan, L.maxPlan);
