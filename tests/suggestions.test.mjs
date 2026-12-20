@@ -43,7 +43,7 @@ const results = { sources: [
   { title: 'Big game tickets sell out', snippet: 'Prices soared.' }
 ] };
 
-test('starters mix trending topics with help prompts and are rebuilt only after five hours', async () => {
+test('starters mix trending topics with help prompts and are rebuilt only after two hours', async () => {
   let clock = 1_000_000_000_000, searches = 0, completions = 0;
   const svc = createStarterService({
     fetchImpl: offline,
@@ -59,7 +59,7 @@ test('starters mix trending topics with help prompts and are rebuilt only after 
   assert.equal(first.refreshAt - first.generatedAt, STARTER_TTL_MS);
   const searchesAfterFirst = searches;
   clock += STARTER_TTL_MS - 1000;
-  assert.equal(await svc.get(), first, 'still fresh just before five hours');
+  assert.equal(await svc.get(), first, 'still fresh just before two hours');
   assert.equal(searches, searchesAfterFirst, 'no new search inside the window');
   clock += 2000;
   const renewed = await svc.get();
@@ -161,6 +161,27 @@ test('if the feeds are unreachable web search is used, and a failed rebuild keep
   assert.equal(after.source, 'live', 'evergreen prompts do not replace real topics because one rebuild failed');
   assert.deepEqual(after.prompts, first.prompts);
   assert.ok(after.refreshAt - clock <= 10 * 60 * 1000 + 1000, 'and another try is due soon');
+});
+
+test('starters are rewritten every two hours and /admin can see the current set, the history and the last build', async () => {
+  assert.equal(STARTER_TTL_MS, 2 * 60 * 60 * 1000);
+  let clock = 20_000_000_000_000, n = 0;
+  const svc = createStarterService({
+    now: () => clock, fetchImpl: offline, search: async () => results,
+    complete: async () => `["Why is topic ${++n} everywhere today?","What is behind story ${n} right now?"]`
+  });
+  assert.equal(svc.status().current, null);
+  const first = await svc.get();
+  clock += STARTER_TTL_MS + 1000;
+  const second = await svc.refresh();
+  const status = svc.status();
+  assert.equal(status.ttlMs, STARTER_TTL_MS);
+  assert.equal(status.building, false);
+  assert.equal(status.current, second);
+  assert.equal(status.history.length, 2, 'each live set is remembered, newest first');
+  assert.equal(status.history[0].generatedAt, second.generatedAt);
+  assert.equal(status.history[1].generatedAt, first.generatedAt);
+  assert.deepEqual(status.lastBuild, { at: second.generatedAt, ok: true, source: 'live' });
 });
 
 test('follow-ups try once more when the first answer is empty', async () => {

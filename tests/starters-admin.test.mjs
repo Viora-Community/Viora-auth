@@ -1,0 +1,97 @@
+/* The /admin starters routes through the real server.js process (fake Backblaze and model, live feeds unreachable). */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+async function fakeB2() {
+  const objects = new Map();
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
+      const prefix = url.searchParams.get('prefix') || '', keys = [...objects.keys()].filter(k => k.startsWith(prefix)).sort();
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      return res.end('<ListBucketResult><IsTruncated>false</IsTruncated>' + keys.map(k => `<Contents><Key>${k}</Key></Contents>`).join('') + '</ListBucketResult>');
+    }
+    if (req.method === 'GET' && url.searchParams.has('versions')) {
+      const prefix = url.searchParams.get('prefix') || '', keys = [...objects.keys()].filter(k => k.startsWith(prefix)).sort();
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      return res.end('<ListVersionsResult><IsTruncated>false</IsTruncated>' + keys.map(k => `<Version><Key>${k}</Key><VersionId>v-${k}</VersionId><IsLatest>true</IsLatest></Version>`).join('') + '</ListVersionsResult>');
+    }
+    const key = url.pathname.split('/').filter(Boolean).slice(1).map(decodeURIComponent).join('/');
+    if (req.method === 'PUT') { const c = []; for await (const x of req) c.push(x); objects.set(key, Buffer.concat(c)); res.writeHead(200); return res.end(); }
+    if (req.method === 'GET' || req.method === 'HEAD') { if (!objects.has(key)) { res.writeHead(404); return res.end(); } res.writeHead(200); return res.end(req.method === 'HEAD' ? undefined : objects.get(key)); }
+    if (req.method === 'DELETE') { objects.delete(key); res.writeHead(204); return res.end(); }
+    res.writeHead(405); res.end();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return { server, objects, port: server.address().port };
+}
+
+/** A fake NVIDIA chat endpoint. mode: 'ok' streams a short answer, 'fail' answers HTTP 500, 'slow' waits before answering. */
+async function fakeNvidia() {
+  const state = { mode: 'ok', calls: 0, delayMs: 0 };
+  const server = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    state.calls++;
+    if (state.mode === 'fail') { res.writeHead(500, { 'Content-Type': 'application/json' }); return res.end('{"error":"boom"}'); }
+    if (state.delayMs) await new Promise(r => setTimeout(r, state.delayMs));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Hello from the test model. ' } }] }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'All good.' }, finish_reason: 'stop' }] }) + '\n\n');
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return { server, state, port: server.address().port };
+}
+const freePort = () => new Promise(r => { const p = http.createServer(); p.listen(0, '127.0.0.1', () => { const n = p.address().port; p.close(() => r(n)); }); });
+
+async function start(extra = {}) {
+  const b2 = await fakeB2(), nv = await fakeNvidia(), port = await freePort(), base = 'http://127.0.0.1:' + port;
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: ['ignore', process.env.CREDIT_TEST_DEBUG ? 'inherit' : 'ignore', 'pipe'],
+    env: { ...process.env, PORT: String(port), SITE_URL: 'http://127.0.0.1', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', TOKEN_SECRET: 'credit-test-secret', ADMIN_EMAILS: 'boss@example.test',
+      NVIDIA_API_KEY: 'nvapi-test', STARTERS_DISABLED: '1', NVIDIA_API_URL: 'http://127.0.0.1:' + nv.port, B2_KEY_ID: 'k', B2_APP_KEY: 's', B2_BUCKET: 'viora-private', B2_ENDPOINT: 'http://127.0.0.1:' + b2.port, B2_REGION: 'us-test-1',
+      B2_FAILOVER_ENABLED: 'false', B2_SECONDARY_ENABLED: 'false', GROQ_API_KEY: '', BRAVE_SEARCH_API_KEY: '', CREDITS_DEFAULT_ALLOWANCE: '6', ...extra }
+  });
+  child.stderr.on('data', d => { if (process.env.CREDIT_TEST_DEBUG) process.stderr.write(d); });
+  for (let i = 0; i < 80; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
+  const call = async (path, { method = 'GET', body, token } = {}) => {
+    const r = await fetch(base + path, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const text = await r.text(); let data = {}; try { data = JSON.parse(text); } catch {}
+    return { status: r.status, data, text, headers: r.headers };
+  };
+  const signup = async (email, name = 'Test') => (await call('/api/auth/signup', { method: 'POST', body: { email, password: 'S3cret-pass phrase', name, terms: true } })).data.token;
+  const login = async email => (await call('/api/auth/login', { method: 'POST', body: { email, password: 'S3cret-pass phrase' } })).data.token;
+  let n = 0;
+  const ask = (token, extraBody = {}) => call('/api/chat', { method: 'POST', token, body: { assistant: 'flash', messages: [{ role: 'user', content: 'distinct question number ' + (++n) + ' ' + Math.random() }], ...extraBody } });
+  const balance = async token => (await call('/api/credits', { token })).data;
+  return { base, b2, nv, call, signup, login, ask, balance, stop: () => { child.kill(); b2.server.close(); nv.server.close(); } };
+}
+
+test('/admin can see the starter questions and ask Viora to write new ones', { timeout: 60000 }, async () => {
+  const s = await start({ STARTERS_DISABLED: '1' });
+  try {
+    const user = await s.signup('walker@example.test', 'Walker');
+    const boss = await s.signup('boss@example.test', 'Boss');
+    assert.equal((await s.call('/api/admin/starters')).status, 401, 'signed out: no access');
+    assert.equal((await s.call('/api/admin/starters', { token: user })).status, 403, 'a normal user is refused');
+    assert.equal((await s.call('/api/admin/starters/refresh', { method: 'POST', token: user })).status, 403);
+    const before = await s.call('/api/admin/starters', { token: boss });
+    assert.equal(before.status, 200);
+    assert.equal(before.data.ttlMs, 2 * 60 * 60 * 1000, 'the set is rewritten every two hours');
+    assert.equal(before.data.current, null, 'nothing built yet because the boot-time build is off here');
+    assert.deepEqual(before.data.history, []);
+    assert.equal((await s.call('/api/admin/starters/refresh', { token: boss })).status, 405);
+    const made = await s.call('/api/admin/starters/refresh', { method: 'POST', token: boss });
+    assert.ok([200, 502].includes(made.status), 'the feeds are unreachable in tests, so it falls back to the evergreen set or reports the failure');
+    const after = await s.call('/api/admin/starters', { token: boss });
+    assert.equal(after.status, 200);
+    assert.equal(after.data.building, false);
+    assert.ok(after.data.current === null || Array.isArray(after.data.current.prompts));
+    const mine = await s.call('/api/starters', { token: user });
+    assert.equal(mine.status, 200, 'people still read the same set from /api/starters');
+  } finally { s.stop(); }
+});
