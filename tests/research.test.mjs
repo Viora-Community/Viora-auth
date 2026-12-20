@@ -216,3 +216,12 @@ test('sales and deals questions are searched, while ordinary writing about sales
     'Draft a script for a product launch'
   ]) assert.notEqual(decide(q), 'search', q);
 });
+
+test('a source returned by several searches outranks an equally scored single-search source', () => {
+  const ranked = rankResearchSources([
+    { url: 'https://one.example/a', title: 'A', relevanceScore: 10 },
+    { url: 'https://two.example/b', title: 'B', relevanceScore: 10 },
+    { url: 'https://two.example/b', title: 'B again', relevanceScore: 9 }
+  ], 5);
+  assert.equal(ranked[0].url, 'https://two.example/b');
+});

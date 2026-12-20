@@ -163,13 +163,16 @@ export function rankResearchSources(sources, limit = 6) {
       if (!key) continue;
       const old = unique.get(key);
       const score = Number(source.relevanceScore) || 0;
-    if (!old || score > (Number(old.relevanceScore) || 0)) unique.set(key, { ...source, sourceType: sourceType(url.href) });
+      /* A page that several different searches all return is better supported than one that only one search found. */
+      const hits = (old?.hits || 1) + (old ? 1 : 0);
+      if (!old || score > (Number(old.relevanceScore) || 0)) unique.set(key, { ...source, sourceType: sourceType(url.href), hits });
+      else old.hits = hits;
     } catch {}
   }
   const weight = { government: 2, academic: 2, documentation: 1, other: 0 };
   /* A site's front page rarely holds the answer to a specific question; prefer a page deeper in the site when one exists. */
   const homepage = source => { try { const u = new URL(source.url); return (u.pathname === '/' || u.pathname === '') && !u.search ? 2 : 0; } catch { return 0; } };
-  const rank = source => (Number(source.relevanceScore) || 0) + weight[source.sourceType] - homepage(source);
+  const rank = source => (Number(source.relevanceScore) || 0) + weight[source.sourceType] - homepage(source) + Math.min(3, ((source.hits || 1) - 1) * 1.5);
   const sorted = [...unique.values()].sort((a, b) => rank(b) - rank(a));
   const max = Math.max(0, Math.floor(Number(limit) || 0)), selected = [], deferred = [], domains = new Map();
   for (const source of sorted) {
