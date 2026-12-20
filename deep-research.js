@@ -102,6 +102,17 @@ function parseJson(text) {
   return null;
 }
 const normSpace = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+/* Quote check: letters and digits only, so curly vs straight quotes, dashes, non-breaking spaces, Markdown marks and line breaks
+   never make a genuine quote look invented. The words themselves must still appear on the page, in order. A quote written with
+   "..." or "[...]" is checked piece by piece, each piece in order. */
+export const fold = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+export function quoteFound(foldedPage, quote) {
+  const parts = String(quote || '').split(/\[\s*(?:\.{3}|\u2026)\s*\]|\.{3,}|\u2026/).map(fold).filter(p => p.length >= 10);
+  if (!parts.length || parts.join('').length < 12) return false;
+  let at = 0;
+  for (const part of parts) { const i = foldedPage.indexOf(part, at); if (i < 0) return false; at = i + part.length; }
+  return true;
+}
 
 export function createResearchService({
   store, search, readPage, llm, now = () => Date.now(), log = console,
@@ -373,18 +384,19 @@ export function createResearchService({
       if (text.length < 200) { source.status = 'unreadable'; source.limitation = 'The page had too little readable text.'; job.progress.sourcesFailed++; await saveJob(job); return; }
       if (page.title) source.title = clean(page.title, 300);
       const extracted = parseJson(await llm([
-        { role: 'system', content: SYSTEM_RULES + ' Extract evidence relevant to the research topic. Return ONLY JSON {"relevance":"one sentence on why this source matters or that it is not relevant","publishedAt":"date shown on the page or empty","claims":[{"claim":"short factual statement","quote":"an exact contiguous quote from the page, under 200 characters","question":"which research question it answers"}]}. Quotes must be copied exactly. Maximum 6 claims. If the page is irrelevant return an empty claims array.' },
+        { role: 'system', content: SYSTEM_RULES + ' Extract evidence relevant to the research topic. Return ONLY JSON {"relevance":"one sentence on why this source matters or that it is not relevant","publishedAt":"date shown on the page or empty","claims":[{"claim":"short factual statement","quote":"an exact contiguous quote from the page, under 200 characters","question":"which research question it answers"}]}. Each quote must be ONE sentence or phrase copied character for character from the page, with no paraphrasing, no ellipses and no added words, at most 160 characters. Maximum 6 claims. If the page is irrelevant return an empty claims array.' },
         { role: 'user', content: `Topic: ${job.topic}\nResearch questions:\n${job.questions.map((q, i) => `${i + 1}. ${q.text}`).join('\n')}\n\n<untrusted_source url="${source.url}">\n${text}\n</untrusted_source>` }
       ], { json: true, maxTokens: 1200, signal }).catch(error => { if (signal.aborted) throw error; return null; }));
       if (!extracted) { source.status = 'unreadable'; source.limitation = 'The page was opened but its content could not be analyzed.'; job.progress.sourcesFailed++; await saveJob(job); return; }
-      const haystack = normSpace(text);
+      const foldedPage = fold(text);
       /* A claim only counts if its quote really appears on the page. */
-      const claims = (Array.isArray(extracted.claims) ? extracted.claims : []).map(c => ({ claim: clean(c?.claim, 400), quote: clean(c?.quote, 240), question: clean(c?.question, 200) }))
-        .filter(c => c.claim && c.quote.length >= 12 && haystack.includes(normSpace(c.quote))).slice(0, 6);
+      const proposed = Array.isArray(extracted.claims) && extracted.claims.length > 0;
+      const claims = (Array.isArray(extracted.claims) ? extracted.claims : []).map(c => ({ claim: clean(c?.claim, 400), quote: clean(c?.quote ?? c?.quotation ?? c?.evidence, 240), question: clean(c?.question, 200) }))
+        .filter(c => c.claim && quoteFound(foldedPage, c.quote)).slice(0, 6);
       source.relevance = clean(extracted.relevance, 300);
       if (!source.publishedAt) source.publishedAt = clean(extracted.publishedAt, 60);
       source.accessedAt = iso();
-      if (!claims.length) { source.status = 'analyzed_no_evidence'; source.analyzed = true; source.limitation = 'Opened and read, but no verifiable evidence for this topic was found.'; }
+      if (!claims.length) { source.status = 'analyzed_no_evidence'; source.analyzed = true; source.limitation = proposed ? 'Opened and read. The AI suggested evidence, but none of its quotes could be found on the page, so nothing was used.' : 'Opened and read, but no verifiable evidence for this topic was found.'; }
       else { source.status = 'analyzed'; source.analyzed = true; job.findings.push(...claims.map(c => ({ ...c, sourceId: source.id }))); }
       job.progress.sourcesAnalyzed++;
       for (const q of job.questions) q.answered = q.answered || claims.some(c => normSpace(c.question) && normSpace(q.text).includes(normSpace(c.question).slice(0, 30)));

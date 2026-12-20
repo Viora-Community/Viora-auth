@@ -114,3 +114,32 @@ test('progress is derived from completed work and shows no estimate without data
   const job = { status: 'running', stage: 'reading', startedAt: new Date(Date.now() - 60000).toISOString(), progress: { readTarget: 10, sourcesAnalyzed: 2, sourcesFailed: 0 } };
   const p = progressOf(job); assert.equal(p.percent, 30); assert.equal(p.estimateSeconds, null); assert.equal(p.approximate, true);
 });
+
+test('quote check ignores punctuation, spacing and ellipses but still rejects invented quotes', async () => {
+  const { fold, quoteFound } = await import('../deep-research.js');
+  const page = fold('Alpha\u2019s \u201Cagent mode\u201D launched in 2025\u00A0\u2014 with a large   context window for developers.\n\nPricing starts at $20 per month for individuals.');
+  assert.ok(quoteFound(page, "Alpha's \"agent mode\" launched in 2025 - with a large context window"));
+  assert.ok(quoteFound(page, '**Pricing starts at $20 per month** for individuals'));
+  assert.ok(quoteFound(page, 'agent mode launched in 2025 ... large context window for developers'));
+  assert.ok(!quoteFound(page, 'context window for developers ... agent mode launched in 2025'), 'pieces must stay in order');
+  assert.ok(!quoteFound(page, 'Alpha was acquired by Beta Corp for two billion dollars'));
+  assert.ok(!quoteFound(page, 'too short'));
+  assert.ok(!quoteFound(page, ''));
+});
+
+test('a source whose quotes differ only in punctuation still yields evidence', async () => {
+  const PAGE2 = 'Alpha\u2019s \u201Cagent mode\u201D launched in 2025 \u2014 with a large context window for developers. '.repeat(6);
+  const llm = async (messages, { json } = {}) => {
+    const sys = messages[0].content;
+    if (sys.includes('Write a concise research plan')) return '1. What is Alpha Assistant?\n2. How does it compare to rivals?';
+    if (sys.includes('Extract evidence')) return JSON.stringify({ relevance: 'Covers Alpha', claims: [{ claim: 'Alpha launched agent mode in 2025', quote: 'Alpha\'s "agent mode" launched in 2025 - with a large context window for developers', question: 'What is Alpha Assistant?' }] });
+    if (sys.includes('Compare the evidence')) return JSON.stringify({ conflicts: [], unsupported: [], gaps: [] });
+    return '# Research Report: Alpha\n\n## Executive Summary\nAlpha launched agent mode in 2025 [S1]. ' + 'Detail. '.repeat(80);
+  };
+  const { svc } = make({ llm, readPage: async () => ({ title: 'Alpha docs', text: PAGE2 }) });
+  const { plan } = await svc.proposePlan({ topic: 'The rise of AI coding assistants' });
+  const started = await svc.start('b@x.com', { topic: 'The rise of AI coding assistants', plan });
+  const done = await wait(svc, 'b@x.com', started.id);
+  assert.equal(done.status, 'completed');
+  assert.ok(done.progress.sourcesAnalyzed >= 1);
+});

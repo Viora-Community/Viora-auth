@@ -1862,53 +1862,27 @@ async function safeFetch(url, hop = 0, timeoutMs = 10000, requestSignal = null) 
 const TEXT_TAGS = new Set(['p','h1','h2','h3','h4','h5','h6','li','td','th','article','section','aside','header','footer','nav','div']);
 const BLOCK_TAGS = new Set(['div','main','article','section','aside','header','footer','nav','p','ol','ul','li','table','thead','tbody','tr','td','th','figcaption','figure','blockquote','pre','hr']);
 
+const NAMED_ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", rsquo: '\u2019', lsquo: '\u2018', ldquo: '\u201C', rdquo: '\u201D', mdash: '\u2014', ndash: '\u2013', hellip: '\u2026', middot: '\u00B7', bull: '\u2022', copy: '\u00A9', reg: '\u00AE', trade: '\u2122', euro: '\u20AC', pound: '\u00A3', laquo: '\u00AB', raquo: '\u00BB', eacute: '\u00E9', egrave: '\u00E8', agrave: '\u00E0', ouml: '\u00F6', uuml: '\u00FC', auml: '\u00E4' };
+/* Pages are quoted back word for word, so typographic entities (&rsquo;, &#8217;, &mdash;) must become the real characters. */
+const decodeEntities = text => String(text).replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z][a-z0-9]{1,9});/gi, (whole, name) => {
+  if (name[0] === '#') { const code = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10); return code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) ? String.fromCodePoint(code) : ' '; }
+  return Object.hasOwn(NAMED_ENTITIES, name.toLowerCase()) ? NAMED_ENTITIES[name.toLowerCase()] : whole;
+});
 function stripHtml(html) {
-  // Remove scripts, styles, noscript, svg, template, head
-  let clean = html.replace(/<(script|style|noscript|svg|template|head)[\s\S]*?<\/\1>/gi, ' ');
-  // Remove HTML tags but keep block structure
-  clean = clean.replace(/<[^>]+>/g, ' ');
-  // Replace certain inline tags with spaces
-  clean = clean.replace(/<br\s*\/?>/gi, '\n');
-  clean = clean.replace(/<[^>]+>/g, ' ');
-  // Unescape entities
-  clean = clean.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-  // Collapse multiple spaces/newlines
-  clean = clean.replace(/\s+/g, ' ').trim();
-  return clean;
+  // Remove comments, scripts, styles, noscript, svg, template and head; block tags and <br> become line breaks, other tags spaces
+  let clean = String(html).replace(/<!--[\s\S]*?-->/g, ' ').replace(/<(script|style|noscript|svg|template|head)\b[\s\S]*?<\/\1>/gi, ' ');
+  clean = clean.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote|table|ul|ol)>/gi, '\n').replace(/<[^>]+>/g, ' ');
+  clean = decodeEntities(clean);
+  return clean.replace(/[ \t\f\v\u00A0]+/g, ' ').replace(/\s*\n\s*/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
-
 function extractMainText(html) {
-  // Very simple main-content extraction:
-  // 1. Look for <main> element first
-  // 2. If not found, look for the largest <div> by character count (rough heuristic)
-  // 3. Strip all tags, keep block-level text
-  let text = stripHtml(html);
-
-  // Try to find <main> content
-  const mainMatch = html.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
-  if (mainMatch) {
-    text = stripHtml(mainMatch[1]);
-  } else {
-    // Fallback: find the largest div (rough proxy for main content)
-    const divMatches = html.match(/<div[^>]*>([\s\S]*?)<\/div>/gi) || [];
-    if (divMatches.length > 0) {
-      let bestDiv = '';
-      let bestLen = 0;
-      for (const div of divMatches) {
-        // Extract just the inner text of this div
-        const inner = stripHtml(div);
-        if (inner.length > bestLen) {
-          bestLen = inner.length;
-          bestDiv = inner;
-        }
-      }
-      if (bestDiv) text = bestDiv;
-    }
-  }
-
-  return text;
+  // <main> first, then the <article> elements, otherwise the whole page. (A "largest div" guess used to cut pages short at the first nested </div>.)
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  if (main) { const text = stripHtml(main[1]); if (text.length > 400) return text; }
+  const articles = [...html.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)].map(m => stripHtml(m[1])).join('\n\n');
+  if (articles.length > 600) return articles;
+  return stripHtml(html);
 }
-
 const textOf = (html) => {
   const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
   const main = extractMainText(html);
