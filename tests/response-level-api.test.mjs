@@ -87,7 +87,8 @@ test('each level sends its own budget, guide and review decision to the provider
     assert.equal(result.level.maxTokens, main.max_tokens, 'the report matches the request that was sent');
     assert.equal(result.level.review, reviewCount === 1);
     for (const call of calls) for (const key of call.keys) {
-      assert.ok(['model', 'messages', 'temperature', 'max_tokens', 'stream'].includes(key), 'unexpected request parameter: ' + key);
+      /* chat_template_kwargs is Flash's fast setting (thinking off), see FLASH_FAST in server.js */
+      assert.ok(['model', 'messages', 'temperature', 'max_tokens', 'stream', 'chat_template_kwargs'].includes(key), 'unexpected request parameter: ' + key);
     }
     seen.push({ level, tokens: main.max_tokens, temperature: main.temperature });
   }
