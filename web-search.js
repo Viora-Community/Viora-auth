@@ -266,7 +266,7 @@ async function fetchBraveContext(query, mode, requestSignal, fetchImpl, attempts
   }
 }
 
-async function fetchTavily(query, mode, requestSignal, fetchImpl, attempts) {
+async function fetchTavily(query, mode, requestSignal, fetchImpl, attempts, intent = 'general') {
   const apiKey = String(process.env.TAVILY_API_KEY || '').trim();
   if (!apiKey) return [];
   const deep = mode === 'deep';
@@ -281,6 +281,7 @@ async function fetchTavily(query, mode, requestSignal, fetchImpl, attempts) {
       body: JSON.stringify({
         query: String(query || '').slice(0, 400),
         search_depth: deep ? 'advanced' : 'basic',
+        ...(intent === 'news' ? { topic: 'news' } : {}),
         max_results: deep ? 12 : 8,
         include_answer: false,
         include_raw_content: false
@@ -341,12 +342,12 @@ export async function searchWeb(query, mode = 'quick', requestSignal = null, fet
       }
     };
 
-    for (const searchQuery of queries) {
+    const runQuery = async searchQuery => {
       const bookTitle = extractBookTitle(searchQuery);
       const intent = classifyIntent(searchQuery, bookTitle);
       const providers = [];
       if (process.env.TAVILY_API_KEY) {
-        providers.push(fetchTavily(searchQuery, mode, requestSignal, fetchImpl, attempts));
+        providers.push(fetchTavily(searchQuery, mode, requestSignal, fetchImpl, attempts, intent));
       }
       if (process.env.BRAVE_SEARCH_API_KEY) {
         providers.push(fetchBraveContext(searchQuery, mode, requestSignal, fetchImpl, attempts));
@@ -394,8 +395,17 @@ export async function searchWeb(query, mode = 'quick', requestSignal = null, fet
           relevant = normalizeResults([...queryItems, ...items], searchQuery, intent, bookTitle);
         }
       }
-      if (relevant.length) collected.push(...relevant);
-      else if (researchMode(mode) === 'quick' && queries.length === 1 && refinementQuery) queries.push(refinementQuery);
+      return relevant;
+    };
+    if (researchMode(mode) === 'deep') {
+      /* The focused queries do not depend on each other, so they run together instead of one after another. */
+      for (const relevant of await Promise.all(queries.map(runQuery))) collected.push(...relevant);
+    } else {
+      for (const searchQuery of queries) {
+        const relevant = await runQuery(searchQuery);
+        if (relevant.length) collected.push(...relevant);
+        else if (queries.length === 1 && refinementQuery) queries.push(refinementQuery);
+      }
     }
   }
 

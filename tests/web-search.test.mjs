@@ -256,3 +256,25 @@ test('a handle query with no matching page reports no relevant sources instead o
   assert.equal(result.sources.length, 0);
   assert.equal(result.status.outcome, 'no_relevant_sources');
 });
+
+test('deep research runs its focused queries at the same time and Tavily is asked for news on news questions', async () => {
+  const { searchWeb } = await import('../web-search.js');
+  const calls = []; let live = 0, peak = 0;
+  const saved = process.env.TAVILY_API_KEY; process.env.TAVILY_API_KEY = 'test-key';
+  try {
+    const fetchImpl = async (url, init = {}) => {
+      live++; peak = Math.max(peak, live);
+      await new Promise(done => setTimeout(done, 15));
+      live--;
+      if (String(url).includes('api.tavily.com')) {
+        const body = JSON.parse(init.body); calls.push(body);
+        return new Response(JSON.stringify({ results: [{ title: 'Battery news today', url: 'https://example.com/battery-' + calls.length, content: 'latest battery news today about solid state batteries', score: 0.9 }] }), { status: 200 });
+      }
+      return new Response('<rss><channel></channel></rss>', { status: 200 });
+    };
+    await searchWeb('latest solid state battery news today', 'deep', null, fetchImpl);
+  } finally { if (saved === undefined) delete process.env.TAVILY_API_KEY; else process.env.TAVILY_API_KEY = saved; }
+  assert.ok(calls.length >= 2, 'deep mode searches more than one query');
+  assert.ok(calls.every(call => call.topic === 'news'), 'news questions ask Tavily for the news topic');
+  assert.ok(peak >= 2, 'queries overlap in time instead of running one by one');
+});
