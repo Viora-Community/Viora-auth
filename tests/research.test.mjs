@@ -200,3 +200,19 @@ test('a site front page ranks below a deeper page with similar relevance', async
   ]).map(source => source.url);
   assert.deepEqual(urls, ['https://example.com/news/season-end', 'https://fortnite.com/']);
 });
+
+test('sales and deals questions are searched, while ordinary writing about sales is not', () => {
+  const decide = content => heuristicResearchDecision([{ role: 'user', content }], { assistant: 'flash' }).decision;
+  for (const q of [
+    "What are the best deals available in Amazon's Super Sunday sale?",
+    'Any good Black Friday deals on laptops?',
+    'Is the Prime Day sale live yet?',
+    'cheapest discounts on headphones at Best Buy',
+    'Are there promo codes for Nike right now?'
+  ]) assert.equal(decide(q), 'search', q);
+  for (const q of [
+    'Write an email announcing our summer sale to customers',
+    'Explain how a flash sale works economically',
+    'Draft a script for a product launch'
+  ]) assert.notEqual(decide(q), 'search', q);
+});
