@@ -740,29 +740,48 @@ function applyPlannerAction(state, actor, input, {confirmed = false} = {}) {
 function plannerSafeState(state) {
   return { version: 1, projects: state.projects, tasks: state.tasks.map(task => ({ ...task, attachments: (task.attachments || []).map(({ storageKey, ...file }) => file) })), activity: state.activity.slice(0, 300) };
 }
+/* Planner asks Viora Flash the same way the Flash chat does: the same key (NVIDIA_FLASH_KEY, else NVIDIA_API_KEY), the same model chain,
+   thinking switched off for speed, and the shared per-model circuit breaker. A model that rejects the no-thinking setting or the
+   JSON response mode is asked again without it, so those settings can never make a Planner request fail. */
 async function plannerModel(messages, key, clientSignal = null) {
   let last = '';
-  const deadline = Date.now() + 25000;
-  for (const model of ASSIST.flash.chain) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), Math.min(8500, remaining));
-    const cancelWithClient = () => controller.abort();
-    if (clientSignal?.aborted) controller.abort();
-    else clientSignal?.addEventListener('abort', cancelWithClient, { once: true });
-    try {
-      const response = await fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 1800, response_format: { type: 'json_object' }, stream: false }), signal: controller.signal });
-      if (!response.ok) { last = `Provider returned HTTP ${response.status}.`; continue; }
-      const data = await response.json();
-      const raw = data.choices?.[0]?.message?.content;
-      const text = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '';
-      const match = text.match(/\{[\s\S]*\}/);
-      if (!match) { last = 'Flash returned an invalid action plan.'; continue; }
-      return JSON.parse(match[0]);
-    } catch (error) {
-      last = controller.signal.aborted && !clientSignal?.aborted ? 'Flash timed out.' : 'Flash could not complete the request.';
-      if (clientSignal?.aborted) break;
-    } finally { clearTimeout(timeout); clientSignal?.removeEventListener('abort', cancelWithClient); }
+  const deadline = Date.now() + 30000;
+  const live = ASSIST.flash.chain.filter(modelUp);
+  for (const model of live.length ? live : ASSIST.flash.chain.slice(0, 1)) {
+    let jsonMode = true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || clientSignal?.aborted) break;
+      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), Math.min(14000, remaining));
+      const cancelWithClient = () => controller.abort();
+      clientSignal?.addEventListener('abort', cancelWithClient, { once: true });
+      let retry = false;
+      try {
+        const quick = quickKwargs(model);
+        const response = await fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 1800, stream: false, ...(jsonMode ? { response_format: { type: 'json_object' } } : {}), ...quick }), signal: controller.signal });
+        if (response.status === 400) {
+          if (quick.chat_template_kwargs) { noThinkRejected.add(model); console.warn('[planner]', model, 'rejected the no-thinking setting'); retry = true; }
+          else if (jsonMode) { jsonMode = false; console.warn('[planner]', model, 'rejected JSON mode'); retry = true; }
+        }
+        if (!retry) {
+          if (!response.ok) { last = `Provider returned HTTP ${response.status}.`; modelFail(model, response.status); }
+          else {
+            const data = await response.json();
+            const raw = data.choices?.[0]?.message?.content;
+            const text = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '';
+            const match = text.match(/\{[\s\S]*\}/);
+            if (!match) { last = 'Flash returned an invalid action plan.'; modelFail(model, 200); }
+            else { const plan = JSON.parse(match[0]); modelOk(model); return plan; }
+          }
+        }
+      } catch (error) {
+        if (clientSignal?.aborted) throw new Error('Request cancelled.');
+        last = controller.signal.aborted ? 'Flash timed out.' : 'Flash could not complete the request.';
+        modelFail(model, 0);
+      } finally { clearTimeout(timeout); clientSignal?.removeEventListener('abort', cancelWithClient); }
+      if (!retry) break;
+    }
+    if (clientSignal?.aborted) break;
   }
   throw new Error(last || 'Flash is unavailable.');
 }
