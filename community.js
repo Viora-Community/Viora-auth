@@ -5,6 +5,8 @@
 
 import crypto from 'node:crypto';
 import { createMessageStore } from './community-messages.js';
+import * as webpushLib from 'web-push';
+import { createPushService } from './push.js';
 
 const API = '/api/community';
 const AI_ID = 'viora-ai';
@@ -384,6 +386,8 @@ export function createCommunityService(deps) {
       iconUrl: mediaUrl(meta.iconId), memberCount: meta.memberCount || 0, createdAt: meta.createdAt, joined: false, brand: meta.brand || 'viora' };
   }
 
+  /* Phones, iPads and computers that registered for Web Push (push.js). Off until the VAPID keys are set. */
+  const push = deps.push || createPushService({ read, write, withLock, webpush: deps.webpush || webpushLib, log: (...args) => console.warn(...args) });
   /* ---------- notifications and SSE ---------- */
   function emit(ids, event, data) {
     const payload = 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
@@ -407,6 +411,8 @@ export function createCommunityService(deps) {
       return write(K.notifications(me.id), box, 4000);
     });
     emit([me.id], 'notification', { notification: item, unread: box.items.filter(x => !x.read).length });
+    /* Someone with Viora open already got it live over the stream; everyone else (closed app, locked phone) gets a push. */
+    if (!hub.get(me.id)?.size) push.send(me.id, { title: 'Viora Community', body: item.text, url: 'community.html', tag: 'vc-' + type }).catch(() => {});
     return item;
   }
 
@@ -1754,6 +1760,13 @@ export function createCommunityService(deps) {
       if (method === 'GET' && path === API + '/users') return json(res, 200, await userSearch(me, u.searchParams.get('q') || '', u.searchParams.get('offset')));
       if (method === 'GET' && path === API + '/search') return json(res, 200, { results: await globalSearch(me, u.searchParams.get('q') || '') });
       if (method === 'GET' && path === API + '/notifications') { const box = await read(K.notifications(me.id), { items: [] }, 2000); return json(res, 200, { items: box.items, unread: box.items.filter(x => !x.read).length }); }
+      if (method === 'GET' && path === API + '/push/key') return json(res, 200, { configured: push.configured(), publicKey: push.configured() ? push.publicKey() : '' });
+      if (method === 'POST' && path === API + '/push/subscribe') {
+        if (!push.configured()) return json(res, 503, { error: 'Push notifications are not set up on the server yet.' });
+        const result = await push.subscribe(me.id, body.subscription, req.headers['user-agent']);
+        return json(res, result.ok ? 200 : 400, result);
+      }
+      if (method === 'POST' && path === API + '/push/unsubscribe') return json(res, 200, await push.unsubscribe(me.id, body.endpoint));
       if (method === 'POST' && path === API + '/notifications/read') {
         const ids = Array.isArray(body.ids) ? body.ids : null;
         const box = await withLock(K.notifications(me.id), async () => {

@@ -44,6 +44,20 @@ The B2 application key needs permission to list files and object versions, read 
 
 The destructive-operation preview is held in server memory for five minutes and expires on a server restart. Large deletion manifests are capped for safety; oversized operations must be divided into smaller category or selected-object batches. No bulk deletion is run by tests or deployment.
 
+## Push notifications on phones and iPads (`push.js`)
+
+Community notifications reach a phone, iPad or computer even when Viora is closed, using standard Web Push.
+Set these as private Render environment variables (never in Git or the website):
+
+- `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`: create the pair once with `npx web-push generate-vapid-keys`.
+- `VAPID_SUBJECT` (optional): a `mailto:` or `https:` contact; defaults to `SITE_URL`.
+
+Without the keys push stays off and nothing else changes. Each account can register up to 8 devices (stored in B2 at
+`community/push/<user id>.json`: the browser's push address and encryption keys, never message content). A person who has Viora open
+already receives the notification live, so a push is only sent when they have no open connection. Dead devices are removed
+automatically. Routes (signed in): `GET /api/community/push/key`, `POST /api/community/push/subscribe`, `POST /api/community/push/unsubscribe`.
+iPhone and iPad only deliver web push to Viora once it has been added to the Home Screen (iOS 16.4 or newer).
+
 ## What is stored
 One JSON object per account at `users/<sha256 of email>.json`: name, email, picture, first and latest sign-in, sign-in count,
 and the answers to the 5 sign-up questions (`profile.js`). Only the fixed option ids are accepted.
