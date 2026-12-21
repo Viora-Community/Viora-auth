@@ -59,7 +59,10 @@ test('planner attachments, recurring tasks, persistence, and account isolation u
     else plan = { message: 'I added the requested study task.', actions: [{ type: 'create_task', projectId: aiProjectId, title: 'AI biology practice', status: 'todo', priority: 'high', dueDate: '2026-11-08', scheduledAt: '2026-11-08T22:00:00-05:00', estimatedMinutes: 30, ref: 'aiTask' }], taskIds: [] };
     if (aiMode === 'stale-create') { plannerAiStartedResolve(); await new Promise(resolve => { releasePlannerAi = resolve; }); }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(plan) } }] }));
+    let content = JSON.stringify(plan);
+    if (aiMode === 'chat') content = 'Hi! What shall we plan?';
+    if (aiMode === 'no-project') content = JSON.stringify({ message: 'Added.', actions: [{ type: 'create_task', title: 'First task', priority: 'Medium', dueDate: null }] });
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   ai.listen(0, '127.0.0.1'); await once(ai, 'listening');
   const aiPort = ai.address().port;
@@ -122,6 +125,16 @@ test('planner attachments, recurring tasks, persistence, and account isolation u
     assert.equal(aiList.status, 200); assert.ok(aiList.data.tasks.some(item => item.title === 'AI biology practice'));
     aiMode = 'create';
     assert.equal((await call(base, '/api/planner/assistant', { method: 'POST', token: bob, body: { command: 'Show tasks', timeZone: 'America/New_York' } })).status, 502, 'AI actions cannot reference another account project');
+    aiMode = 'chat';
+    const chat = await call(base, '/api/planner/assistant', { method: 'POST', token: bob, body: { command: 'hi', history: [{ role: 'assistant', text: 'Hello' }] } });
+    assert.equal(chat.status, 200, 'a plain answer is a reply, not an error'); assert.equal(chat.data.message, 'Hi! What shall we plan?');
+    aiMode = 'no-project';
+    const first = await call(base, '/api/planner/assistant', { method: 'POST', token: makeToken('carol@example.test', tokenSecret), body: { command: 'add my first task' } });
+    assert.equal(first.status, 200, 'a brand-new account can add a task'); assert.equal(first.data.state.projects[0].name, 'My tasks'); assert.equal(first.data.state.tasks[0].title, 'First task');
+    aiMode = 'create';
+    assert.equal((await call(base, '/api/planner/push/key')).status, 401);
+    assert.ok((await call(base, '/api/planner/push/key', { token: alice })).data.publicKey);
+    assert.equal((await call(base, '/api/planner/push/subscribe', { method: 'POST', token: alice, body: { subscription: { endpoint: 'https://localhost/x', keys: {} } } })).status, 400);
     const completed = await call(base, '/api/planner/actions', { method: 'POST', token: alice, body: { actions: [{ type: 'update_task', taskId: task.id, status: 'completed' }] } });
     assert.equal(completed.data.state.tasks.length, 3, 'completing a recurring task creates its next occurrence');
     const persisted = await call(base, '/api/planner/state', { token: alice });
