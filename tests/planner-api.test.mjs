@@ -61,6 +61,7 @@ test('planner attachments, recurring tasks, persistence, and account isolation u
     res.writeHead(200, { 'Content-Type': 'application/json' });
     let content = JSON.stringify(plan);
     if (aiMode === 'chat') content = 'Hi! What shall we plan?';
+    if (aiMode === 'odd-shape') content = JSON.stringify({ message: 'Added.', actions: [{ create_task: { title: 'Wrapped', projectId: 'inbox', dueDate: '2026-12-21T17:00:00-05:00', tags: 'a,b' } }, { action: 'create_task', params: { title: 'Params' } }] });
     if (aiMode === 'no-project') content = JSON.stringify({ message: 'Added.', actions: [{ type: 'create_task', title: 'First task', priority: 'Medium', dueDate: null }] });
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
@@ -131,6 +132,10 @@ test('planner attachments, recurring tasks, persistence, and account isolation u
     aiMode = 'no-project';
     const first = await call(base, '/api/planner/assistant', { method: 'POST', token: makeToken('carol@example.test', tokenSecret), body: { command: 'add my first task' } });
     assert.equal(first.status, 200, 'a brand-new account can add a task'); assert.equal(first.data.state.projects[0].name, 'My tasks'); assert.equal(first.data.state.tasks[0].title, 'First task');
+    aiMode = 'odd-shape';
+    const odd = await call(base, '/api/planner/assistant', { method: 'POST', token: makeToken('dan@example.test', tokenSecret), body: { command: 'add two tasks' } });
+    assert.equal(odd.status, 200, JSON.stringify(odd.data));
+    assert.deepEqual(odd.data.state.tasks.map(item => item.title), ['Wrapped', 'Params']); assert.equal(odd.data.state.tasks[0].dueDate, '2026-12-21');
     aiMode = 'create';
     assert.equal((await call(base, '/api/planner/push/key')).status, 401);
     assert.ok((await call(base, '/api/planner/push/key', { token: alice })).data.publicKey);
