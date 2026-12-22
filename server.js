@@ -10,6 +10,7 @@ import { createStarterService, generateFollowUps } from './suggestions.js';
 import { createImageService, planImages, decideImages, imageEvent, IMAGE_NOTE, cleanQuery as cleanImageQuery } from './images.js';
 import { findLinks, readLinks } from './linked-pages.js';
 import { createTranscriptService, youtubeId } from './transcripts.js';
+import { createShareService, ShareError, shareKey, shareIndexKey } from './shares.js';
 import { createSseCompletionTracker, peekForContent, replayStream } from './stream-completion.js';
 import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, keepsWording, tidyRewrite, validateHumanizeOutput } from './humanize-control.js';
 import { createVoiceService } from './transcribe.js';
@@ -137,6 +138,7 @@ const voice = createVoiceService();
 const imageService = createImageService({ log: (...args) => console.warn(...args) });
 /* What is said in a linked YouTube video (transcripts.js). Off until SUPADATA_API_KEY is set. */
 const transcripts = createTranscriptService({ log: (...args) => console.warn(...args) });
+const shareService = createShareService({ getJson, putJson, deleteObject, lock: withAccountLock });
 /* Spoken replies: one reply is cut into short pieces and each piece is one request, so this budget is larger than the recording one (120 a minute per account). */
 const speech = createSpeechService();
 const speakHits = new Map();
@@ -459,7 +461,10 @@ async function deleteAccountStorageVersions(email, digest) {
   const auditKeys = await findAccountAuditKeys(email);
   const passkeys = (await getJson(userKey(email)))?.passkeys || [];
   const refCode = (await getJson(rewardKey(email)))?.refCode || '';
+  const shared = await shareService.list(email);
   const targets = [
+    ...shared.map(s => ({ prefix: shareKey(s.id), exact: true })),
+    { prefix: shareIndexKey(email), exact: true },
     // Pointers go before the record that lists them, so a retried deletion can still find them.
     ...passkeys.map(p => ({ prefix: passkeyIndexKey(p.id), exact: true })),
     { prefix: userKey(email), exact: true },
@@ -3209,6 +3214,33 @@ http.createServer(async (req, res) => {
       const followups = await generateFollowUps({ messages: body.messages, complete: (messages, options) => flashComplete(messages, options) });
       res.setHeader('Cache-Control', 'no-store');
       return json(res, 200, { followups });
+    }
+
+    // Shared chat links (shares.js). Reading one is public; making, listing and turning off need the owner.
+    if (u.pathname === '/api/shared' || u.pathname === '/api/share' || u.pathname === '/api/share/revoke') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!b2Ready()) return json(res, 503, { error: 'Sharing is not available right now.' });
+      try {
+        if (u.pathname === '/api/shared') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Use GET.' });
+          if (limited('shared:' + clientIp(req), 60)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+          return json(res, 200, await shareService.read(String(u.searchParams.get('id') || '')));
+        }
+        const user = await userOf(req);
+        if (!user) return json(res, 401, { error: 'Please sign in again.' });
+        const email = normEmail(user.email);
+        if (limited('share:' + email, 20)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+        if (u.pathname === '/api/share' && req.method === 'GET') return json(res, 200, { shares: await shareService.list(email) });
+        if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
+        let body; try { body = await readBody(req, 900000); } catch { return json(res, 400, { error: 'This chat is too long to share.' }); }
+        if (u.pathname === '/api/share') return json(res, 200, await shareService.create(email, body));
+        await shareService.revoke(email, String(body.id || ''));
+        return json(res, 200, { ok: true });
+      } catch (error) {
+        if (error instanceof ShareError) return json(res, error.status, { error: error.message });
+        console.error('[share] failed:', error?.message || error);
+        return json(res, 503, { error: 'Sharing is not available right now.' });
+      }
     }
 
     if (u.pathname === '/api/video') {

@@ -423,3 +423,9 @@ Text messages live in the Viora Auth server's own SQLite database (Node's built-
 
 Only existing captions are requested, never AI transcription. Long transcripts are cut to 14,000 characters.
 Vimeo is not supported. Limits and the one-hour cache are in memory, so they reset when the server restarts.
+
+## Shared chat links
+
+`POST /api/share` saves a read-only copy of a chat (message text only) and `GET /api/shared?id=` serves it without
+sign-in. `GET /api/share` lists your links and `POST /api/share/revoke` turns one off. At most 20 per account.
+Needs the `B2_*` storage settings. Account deletion removes them.
