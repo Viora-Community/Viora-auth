@@ -80,6 +80,15 @@ export function createPlannerPush({ getJson, putJson, subject = 'https://viora-w
       });
     },
     remove(email) { return change(data => { delete data.accounts[idFor(email)]; }); },
+    /* One-off notification to every device of an account, such as a Community message. Returns how many were reached. */
+    async notify(email, payload) {
+      const data = await load(), account = data.accounts[idFor(email)];
+      if (!account?.subs.length) return 0;
+      const { sent, gone } = await deliver(data, account.subs, payload);
+      if (gone.length) await change(next => { const item = next.accounts[idFor(email)]; if (item) drop(item, gone); });
+      return sent;
+    },
+    async has(email) { return !!(await load()).accounts[idFor(email)]?.subs.length; },
     async test(email) {
       const data = await load(), account = data.accounts[idFor(email)];
       if (!account?.subs.length) return 0;

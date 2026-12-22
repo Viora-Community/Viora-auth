@@ -396,7 +396,26 @@ export function createCommunityService(deps) {
       if (!set.size) hub.delete(id);
     }
   }
+  /* Sends a notification to the person's phones, tablets and computers. Never delays or fails the action itself.
+     The text names who and where, never what was written, so it is safe on a lock screen. */
+  function pushTo(me, type, message, link = null) {
+    if (!deps.push) return;
+    (async () => {
+      const email = me.email || (await resolveUser(me.id))?.email;
+      if (!email || !(await deps.push.has(email))) return;
+      const doc = await getUser(me.id);
+      if (doc.settings.notifications[NOTIFY_PREF[type] || 'messages'] === false) return;
+      if (!rate(me.id, 'push', 30, 60e3)) return;
+      let url = 'community.html';
+      if (link?.type === 'channel' && link.communityId) url += '#' + new URLSearchParams({ c: link.communityId, ch: link.channelId });
+      // Browsers name a direct chat after the other person.
+      else if (link?.type === 'dm' && link.from) url += '#' + new URLSearchParams({ dm: 'u-' + link.from });
+      const chat = link?.channelId || link?.dmId || type;
+      await deps.push.send(email, { kind: 'community', title: 'Viora Community', body: clean(message, 180), tag: 'viora-community-' + chat, url });
+    })().catch(error => console.warn('[community] push failed:', error?.message || error));
+  }
   async function notify(me, type, message, link = null) {
+    pushTo(me, type, message, link);
     const doc = await getUser(me.id);
     const pref = NOTIFY_PREF[type] || 'messages';
     if (doc.settings.notifications[pref] === false) return null;
@@ -1646,9 +1665,17 @@ export function createCommunityService(deps) {
           const mentioned = new Set(mentionIds(saved.message.content, community));
           for (const id of otherIds) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
           notifyMentions(community, channel, saved.message, recipients, me).catch(() => {});
-          for (const id of otherIds.slice(0, 10)) if (!hub.has(id) && !mentioned.has(id)) notify(community.members[id], 'message', me.name + ' sent a message in #' + channel.name, { type: 'channel', communityId: community.id, channelId: scopeId, messageId: saved.message.id }).catch(() => {});
+          const text = me.name + ' sent a message in #' + channel.name;
+          const link = { type: 'channel', communityId: community.id, channelId: scopeId, messageId: saved.message.id };
+          const noted = new Set(otherIds.slice(0, 10).filter(id => !hub.has(id) && !mentioned.has(id)));
+          for (const id of noted) notify(community.members[id], 'message', text, link).catch(() => {});
+          // Everyone else who is not already covered: an open tab or a locked phone still needs the push.
+          for (const id of otherIds.slice(0, 100)) if (!noted.has(id) && !mentioned.has(id)) pushTo({ id }, 'message', text, link);
         } else {
-          for (const id of otherIds) if (hub.has(id)) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
+          for (const id of otherIds) {
+            if (hub.has(id)) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
+            pushTo({ id }, 'message', me.name + ' sent you a message', { type: 'dm', dmId: scopeId, from: me.id });
+          }
         }
         /* The server owns Viora replies. A relayed @Viora or /ai message triggers one; clients never publish AI text. */
         if (/^\s*\/ai\b/i.test(saved.message.content) || /@viora\b/i.test(saved.message.content)) {

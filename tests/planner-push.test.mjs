@@ -31,3 +31,20 @@ test('a due reminder is pushed once, and dead devices are forgotten', async () =
   await push.tick(Date.parse(at) + 1000);
   assert.deepEqual(Object.values(store.get('push/planner.json').accounts)[0].subs, []);
 });
+
+test('a one-off notification reaches the account devices and writes nothing', async () => {
+  const store = new Map(), sent = []; let writes = 0;
+  const push = createPlannerPush({
+    getJson: async key => store.get(key) ?? null,
+    putJson: async (key, value) => { writes++; store.set(key, structuredClone(value)); },
+    send: async (to, payload) => { sent.push(JSON.parse(payload)); },
+  });
+  await push.subscribe('a@example.test', sub, []);
+  const before = writes;
+  assert.equal(await push.has('a@example.test'), true);
+  assert.equal(await push.has('b@example.test'), false);
+  assert.equal(await push.notify('a@example.test', { title: 'Viora Community', body: 'Hi' }), 1);
+  assert.equal(await push.notify('b@example.test', { title: 'x' }), 0);
+  assert.equal(sent.length, 1);
+  assert.equal(writes, before);
+});

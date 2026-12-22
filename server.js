@@ -423,6 +423,8 @@ const community = createCommunityService({
   verifyMedia: verifyCommunityMedia,
   apiBase: BASE,
   siteUrl: SITE,
+  /* Phone and tablet notifications use the same device list as Planner reminders (created just below). */
+  push: b2Ready() ? { has: email => plannerPush.has(email), send: (email, payload) => plannerPush.notify(email, payload) } : null,
   /* Text messages live in the auth server's own SQLite database, never in B2. Point COMMUNITY_DB_PATH at a
      persistent disk in production and set COMMUNITY_MESSAGE_KEY to encrypt message bodies at rest. */
   messageDbPath: process.env.COMMUNITY_DB_PATH || 'data/community.sqlite',
