@@ -173,6 +173,9 @@ export function createCommunityService(deps) {
     const hit = cache.get(key);
     if (hit && hit.until > now()) return structuredClone(hit.value);
     const stored = await getJson(key);
+    /* A save that landed while this read was waiting is newer: never cache the older copy over it. */
+    const latest = cache.get(key);
+    if (latest !== hit && latest && latest.until > now()) return structuredClone(latest.value);
     if (stored == null) {
       // The reminder timer asks every 30 seconds, so "there are no reminders" is remembered too.
       if (longLived(key)) cache.set(key, { value: structuredClone(fallback), until: now() + REMINDERS_CACHE });
