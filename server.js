@@ -9,6 +9,7 @@ import { buildResearchContext, searchWeb } from './web-search.js';
 import { createStarterService, generateFollowUps } from './suggestions.js';
 import { createImageService, planImages, decideImages, imageEvent, IMAGE_NOTE, cleanQuery as cleanImageQuery } from './images.js';
 import { findLinks, readLinks } from './linked-pages.js';
+import { createTranscriptService, youtubeId } from './transcripts.js';
 import { createSseCompletionTracker, peekForContent, replayStream } from './stream-completion.js';
 import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, keepsWording, tidyRewrite, validateHumanizeOutput } from './humanize-control.js';
 import { createVoiceService } from './transcribe.js';
@@ -134,6 +135,8 @@ const voiceLimited = (k) => { const n = Date.now(), a = (voiceHits.get(k) || [])
 const voice = createVoiceService();
 /* Pictures in answers (images.js): searched on the server with the Brave key (BRAVE_SEARCH_API_KEY) or Wikimedia Commons, cached briefly in memory only. */
 const imageService = createImageService({ log: (...args) => console.warn(...args) });
+/* What is said in a linked YouTube video (transcripts.js). Off until SUPADATA_API_KEY is set. */
+const transcripts = createTranscriptService({ log: (...args) => console.warn(...args) });
 /* Spoken replies: one reply is cut into short pieces and each piece is one request, so this budget is larger than the recording one (120 a minute per account). */
 const speech = createSpeechService();
 const speakHits = new Map();
@@ -3206,6 +3209,22 @@ http.createServer(async (req, res) => {
       const followups = await generateFollowUps({ messages: body.messages, complete: (messages, options) => flashComplete(messages, options) });
       res.setHeader('Cache-Control', 'no-store');
       return json(res, 200, { followups });
+    }
+
+    if (u.pathname === '/api/video') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
+      if (limited('video:' + normEmail(user.email), 10)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+      const id = youtubeId(body.url);
+      if (!id) return json(res, 400, { error: 'Only YouTube links have transcripts.' });
+      const result = await transcripts.get(id, normEmail(user.email));
+      res.setHeader('Cache-Control', 'no-store');
+      if (result.state === 'ready') return json(res, 200, { transcript: result.transcript });
+      if (result.state === 'none') return json(res, 404, { error: 'This video has no captions.' });
+      if (result.state === 'limit') return json(res, 429, { error: 'The daily transcript limit is reached. Try again tomorrow.' });
+      return json(res, 503, { error: 'Transcripts are not available right now.' });
     }
 
     if (u.pathname === '/api/images') {

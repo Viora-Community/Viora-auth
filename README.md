@@ -411,3 +411,15 @@ Text messages live in the Viora Auth server's own SQLite database (Node's built-
   - `GET /api/community/relay` (mailbox) lists pending SQLite messages plus legacy invites and `POST /api/community/relay/ack` confirms them.
   - `POST /api/community/channels/:id/read` and `POST /api/community/dms/:id/read` stamp read receipts; senders receive `message-status` over the existing SSE stream. The stream stays SSE (the existing backend has no WebSocket endpoint); browsers reconnect with backoff and sync on reconnect.
 - **Browser cache**: `repo/assets/x/community-local.js` keeps conversations, messages, the outbox, retry state and sync cursor in IndexedDB (`viora_community_local`), never relying on localStorage for messages. Pending messages are sent in order, keep the same id across retries, show Sending/Sent/Delivered/Read or Failed with a Retry button, and sync pulls history for every device.
+
+## Video transcripts
+
+`POST /api/video` returns the captions of a linked YouTube video so Viora knows what is said in it. It uses
+[Supadata](https://supadata.ai) and stays off (503) until the key is set.
+
+- `SUPADATA_API_KEY`: private Render environment variable.
+- `TRANSCRIPT_DAILY_LIMIT`: lookups per day for the whole site (default 50).
+- `TRANSCRIPT_USER_DAILY_LIMIT`: lookups per day for one person (default 10).
+
+Only existing captions are requested, never AI transcription. Long transcripts are cut to 14,000 characters.
+Vimeo is not supported. Limits and the one-hour cache are in memory, so they reset when the server restarts.
