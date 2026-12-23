@@ -1552,7 +1552,7 @@ export function createCommunityService(deps) {
      Chats are saved in each person's browser. The server only holds a message until the recipient's browser
      has saved it and confirms; then it is deleted here. */
   const inboxKey = id => 'community/inbox/' + id + '.json';
-  const INBOX_MAX = 2000, RELAY_FILES = 2.8e6; // base64 characters, about 2 MB of files per message
+  const INBOX_MAX = 2000, RELAY_FILES = 22.4e6; // base64 characters, about 16 MB of files per message
   const RELAY_KINDS = ['message', 'edit', 'delete', 'reaction', 'tasks', 'vote'];
   async function deliver(ids, item) {
     await Promise.all(ids.map(id => withLock(inboxKey(id), async () => {
@@ -1576,7 +1576,7 @@ export function createCommunityService(deps) {
       size: Number(a?.size) || 0,
       data: String(a?.data || '').replace(/^data:[^,]*,/, '')
     }));
-    if (attachments.reduce((n, a) => n + a.data.length, 0) > RELAY_FILES) throw httpError(413, 'Files sent to other people must be under 2 MB.');
+    if (attachments.reduce((n, a) => n + a.data.length, 0) > RELAY_FILES) throw httpError(413, 'Files sent to other people must be under 16 MB in one message.');
     const short = value => value == null || JSON.stringify(value).length <= 6000 ? value || null : null;
     const content = clean(input?.content, 4000);
     if (!content && !attachments.length) throw httpError(400, 'Write a message or add a file.');
@@ -1596,7 +1596,7 @@ export function createCommunityService(deps) {
       const max = IMAGE_TYPES[item.contentType] ? LIMITS.imageBytes : VIDEO_TYPES[item.contentType] ? LIMITS.videoBytes : LIMITS.fileBytes;
       if (!bytes.length || bytes.length > max) throw httpError(400, 'That file is too large.');
       total += bytes.length;
-      if (total > 2 * 1024 * 1024) throw httpError(413, 'Files sent to other people must be under 2 MB.');
+      if (total > 16 * 1024 * 1024) throw httpError(413, 'Files sent to other people must be under 16 MB in one message.');
       if (IMAGE_TYPES[item.contentType] && !IMAGE_TYPES[item.contentType].magic(bytes)) throw httpError(400, 'That image could not be read.');
       if (VIDEO_TYPES[item.contentType] && !VIDEO_TYPES[item.contentType].magic(bytes)) throw httpError(400, 'That video does not match its type.');
       if (FILE_TYPES[item.contentType] && !FILE_TYPES[item.contentType].magic(bytes)) throw httpError(400, 'That file does not match its type.');
