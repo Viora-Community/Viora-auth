@@ -429,3 +429,10 @@ Vimeo is not supported. Limits and the one-hour cache are in memory, so they res
 `POST /api/share` saves a read-only copy of a chat (message text only) and `GET /api/shared?id=` serves it without
 sign-in. `GET /api/share` lists your links and `POST /api/share/revoke` turns one off. At most 20 per account.
 Needs the `B2_*` storage settings. Account deletion removes them.
+
+## Community calls (`calls.js`)
+
+Voice, video and screen sharing in Community direct messages and channels. Audio and video go directly between browsers (WebRTC, at most 6 people); the server only keeps who is in each call (in memory) and passes connection setup over the existing SSE stream.
+
+- `GET /api/community/calls`, `POST /api/community/calls/{join,signal,ping,leave,decline}`. Direct calls need friendship; channel calls need access to the channel, re-checked every 15 seconds.
+- Google's public STUN servers are used by default. Some networks (many school, office and mobile ones) block direct connections; set `TURN_URLS` (comma separated), `TURN_USERNAME` and `TURN_CREDENTIAL` to relay through a TURN server.

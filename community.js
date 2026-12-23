@@ -114,6 +114,8 @@ function nextWeekend(now) {
   return [sat, satPM, sun].map(date => date.toLocaleString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' UTC');
 }
 
+import { createCallRooms, iceServersFrom } from './calls.js';
+
 export function createCommunityService(deps) {
   const {
     getJson, putJson, getObject, putObject, listUsers, userOf, json, readBody, cors, b2Ready,
@@ -1760,6 +1762,38 @@ export function createCommunityService(deps) {
   }
   function httpError(status, message) { const error = new Error(message); error.status = status; return error; }
 
+  /* ---------- calls ---------- */
+  const calls = createCallRooms({ emit, now, iceServers: iceServersFrom(deps.env || process.env) });
+  /* Channel calls are open to whoever can see the channel; direct calls only to friends who have not blocked each other. */
+  async function callScope(me, body) {
+    if (body?.scopeType === 'channel') {
+      const c = await getCommunity(clean(body.communityId, 80));
+      const channel = c?.channels?.find(x => x.id === body.scopeId);
+      if (!c || !channel || !channelAccess(c, channel, me.id)) throw httpError(403, 'You are not in that channel.');
+      const audience = await recipientsForChannel(c, channel);
+      return { key: 'channel:' + channel.id, type: 'channel', communityId: c.id, channelId: channel.id, audience,
+        request: { scopeType: 'channel', communityId: c.id, scopeId: channel.id } };
+    }
+    const to = clean(body?.to, 80);
+    const doc = await getUser(me.id);
+    if (!to || to === me.id || !doc.friends.some(f => f.id === to) || await blockedBetween(me, to)) throw httpError(403, 'You can only call your friends.');
+    return { key: 'dm:' + [me.id, to].sort().join('|'), type: 'dm', audience: [me.id, to], request: { scopeType: 'dm', to } };
+  }
+  async function callRoute(me, action, body) {
+    if (action === 'join') {
+      if (!rate(me.id, 'call-join', 20, 60e3)) throw httpError(429, 'Too many calls. Wait a minute.');
+      return calls.join(me, await callScope(me, body), body);
+    }
+    if (action === 'signal') {
+      if (!rate(me.id, 'call-signal', 900, 60e3)) throw httpError(429, 'The call is sending too much. Rejoin in a minute.');
+      return calls.signal(me, body);
+    }
+    if (action === 'ping') return calls.ping(me, body, request => callScope(me, request).catch(error => { if (error?.status === 403) return null; throw error; }));
+    if (action === 'leave') return calls.leave(me, body);
+    if (action === 'decline') return calls.decline(me, body);
+    throw httpError(404, 'Community endpoint not found.');
+  }
+
   /* ---------- routes ---------- */
   async function handle(req, res, u) {
     const path = u.pathname.replace(/\/+$/, '');
@@ -1779,6 +1813,10 @@ export function createCommunityService(deps) {
       if (method === 'POST' && path === API + '/delivery') return json(res, 200, await acknowledgeDelivery(me, body.items));
       if (!b2Ready()) return json(res, 503, { error: 'Community storage is not configured.' });
 
+      if (parts[0] === 'calls') {
+        if (method === 'GET' && !parts[1]) return json(res, 200, { calls: calls.list(me) });
+        if (method === 'POST') return json(res, 200, await callRoute(me, parts[1], body || {}));
+      }
       if (method === 'GET' && path === API + '/bootstrap') return json(res, 200, await bootstrap(me, u.searchParams.get('light') === '1'));
       if (method === 'GET' && path === API + '/discover') return json(res, 200, { communities: await discover(me, u.searchParams.get('q') || '') });
       if (method === 'GET' && path === API + '/users') return json(res, 200, await userSearch(me, u.searchParams.get('q') || '', u.searchParams.get('offset')));
@@ -2065,6 +2103,7 @@ export function createCommunityService(deps) {
           if (!set.size) dead.push(uid);
         }
         for (const uid of dead) hub.delete(uid);
+        calls.sweep();
         for (const uid of hub.keys()) touch(uid, presence.get(uid)?.status === 'away' ? 'away' : 'online');
         for (const [id, p] of presence) if (p.status !== 'offline' && now() - p.at > 5 * 60e3) { presence.set(id, { status: 'offline', at: now() }); broadcastPresence(id, 'offline'); }
       }, 25e3); heartbeat.unref?.();

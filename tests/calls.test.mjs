@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCallRooms, iceServersFrom, CALL_LIMIT } from '../calls.js';
+import { createCommunityService } from '../community.js';
+import { createHash } from 'node:crypto';
+
+const uid = email => createHash('sha256').update(email).digest('hex').slice(0, 24);
+const [A, B, C] = ['a@x.com', 'b@x.com', 'c@x.com'];
+function setup() {
+  const files = new Map(), state = { clock: Date.now() };
+  const users = [{ email: A, name: 'Ann' }, { email: B, name: 'Ben' }, { email: C, name: 'Cat' }];
+  const svc = createCommunityService({
+    b2Ready: () => true, getJson: async k => structuredClone(files.get(k) ?? null), putJson: async (k, v) => { files.set(k, structuredClone(v)); },
+    putObject: async () => {}, listUsers: async () => users, userOf: async req => users.find(u => u.email === req.headers.authorization) || null,
+    json: (res, code, body) => { res.code = code; res.body = body; }, readBody: async req => req.body || {}, cors: () => ({}), now: () => state.clock, env: {}
+  });
+  const call = async (who, method, path, body) => {
+    const res = {};
+    await svc.handle({ method, headers: { authorization: who }, body }, res, new URL('/api/community' + path, 'http://x'));
+    return res;
+  };
+  const friend = async (x, y) => { await call(x, 'POST', '/friends/requests', { userId: uid(y) }); await call(y, 'POST', `/friends/requests/${uid(x)}/accept`); };
+  return { call, friend, state };
+}
+
+test('only friends can call each other, and only they can use the call', async () => {
+  const s = setup();
+  assert.equal((await s.call(A, 'POST', '/calls/join', { scopeType: 'dm', to: uid(B) })).code, 403);
+  await s.friend(A, B);
+  const a = (await s.call(A, 'POST', '/calls/join', { scopeType: 'dm', to: uid(B), media: { audio: true } })).body;
+  assert.equal(a.peers.length, 0);
+  assert.equal((await s.call(C, 'GET', '/calls')).body.calls.length, 0);
+  const b = (await s.call(B, 'POST', '/calls/join', { scopeType: 'dm', to: uid(A), media: { audio: true } })).body;
+  assert.equal(b.room, a.room);
+  assert.deepEqual(b.peers.map(p => p.user.name), ['Ann']);
+  const offer = { room: a.room, peerId: b.peerId, to: a.peerId, data: { description: { type: 'offer', sdp: 'v=0' } } };
+  assert.equal((await s.call(B, 'POST', '/calls/signal', offer)).code, 200);
+  assert.equal((await s.call(C, 'POST', '/calls/signal', offer)).code, 404, 'nobody can speak for someone else');
+  assert.equal((await s.call(B, 'POST', '/calls/signal', { ...offer, data: {} })).code, 400);
+  await s.call(A, 'POST', '/block/' + uid(B));
+  assert.equal((await s.call(B, 'POST', '/calls/ping', { room: b.room, peerId: b.peerId })).code, 403, 'blocking ends the call');
+});
+
+test('channel calls are for members only, and silent browsers drop out', async () => {
+  const s = setup();
+  const c = (await s.call(A, 'POST', '/communities', { name: 'Club', visibility: 'private' })).body.community;
+  const where = { scopeType: 'channel', communityId: c.id, scopeId: c.channels[0].id };
+  assert.equal((await s.call(A, 'POST', '/calls/join', where)).code, 200);
+  assert.equal((await s.call(B, 'POST', '/calls/join', where)).code, 403);
+  assert.equal((await s.call(A, 'GET', '/calls')).body.calls[0].peers.length, 1);
+  s.state.clock += 60e3;
+  assert.equal((await s.call(A, 'GET', '/calls')).body.calls.length, 0);
+});
+
+test('a call holds a limited number of people and one device for each', () => {
+  const events = [], rooms = createCallRooms({ emit: (ids, name, data) => events.push({ ids, name, data }) });
+  const scope = { key: 'channel:x', type: 'channel', audience: [], request: {} };
+  for (let i = 0; i < CALL_LIMIT; i++) rooms.join({ id: 'u' + i, name: 'U' }, scope, {});
+  assert.throws(() => rooms.join({ id: 'late', name: 'L' }, scope, {}), /full/);
+  assert.equal(rooms.join({ id: 'u0', name: 'U' }, scope, {}).peers.length, CALL_LIMIT - 1);
+  assert.equal(iceServersFrom({ TURN_URLS: 'turn:t.example', TURN_USERNAME: 'u', TURN_CREDENTIAL: 'p' }).length, 2);
+});
