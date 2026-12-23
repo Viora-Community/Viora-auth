@@ -410,6 +410,7 @@ export function createCommunityService(deps) {
       if (!email || !(await deps.push.has(email))) return;
       const doc = await getUser(me.id);
       if (doc.settings.notifications[NOTIFY_PREF[type] || 'messages'] === false) return;
+      if (type !== 'mention' && [link?.channelId, link?.dmId, link?.from && 'u-' + link.from].some(id => id && doc.settings?.muted?.includes(id))) return;
       if (!rate(me.id, 'push', 30, 60e3)) return;
       let url = 'community.html';
       if (link?.type === 'channel' && link.communityId) url += '#' + new URLSearchParams({ c: link.communityId, ch: link.channelId });
@@ -1517,6 +1518,7 @@ export function createCommunityService(deps) {
     if (body.notifications && typeof body.notifications === 'object') {
       for (const key of Object.keys(doc.settings.notifications)) if (typeof body.notifications[key] === 'boolean') doc.settings.notifications[key] = body.notifications[key];
     }
+    if (Array.isArray(body.muted)) doc.settings.muted = body.muted.filter(x => typeof x === 'string' && x.length <= 120).slice(0, 200);
     if (['online', 'away', 'offline'].includes(body.presence)) { doc.settings.presence = body.presence; touch(me.id, body.presence); }
     await saveUser(doc);
     return doc.settings;
