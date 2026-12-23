@@ -43,7 +43,7 @@ export function createPlannerPush({ getJson, putJson, subject = 'https://viora-w
     const gone = []; let sent = 0;
     await Promise.all(subs.map(async sub => {
       try {
-        await send(sub, JSON.stringify(payload), { vapidDetails: { subject, ...data.vapid }, TTL: 6 * 3600, urgency: 'high', timeout: 10000 });
+        await send(sub, JSON.stringify(payload), { vapidDetails: { subject, ...data.vapid }, TTL: payload.ttl || 6 * 3600, urgency: 'high', timeout: 10000 });
         sent++;
       } catch (error) {
         if (error?.statusCode === 404 || error?.statusCode === 410) gone.push(sub.endpoint);

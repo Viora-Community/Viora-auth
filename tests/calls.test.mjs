@@ -6,13 +6,13 @@ import { createHash } from 'node:crypto';
 
 const uid = email => createHash('sha256').update(email).digest('hex').slice(0, 24);
 const [A, B, C] = ['a@x.com', 'b@x.com', 'c@x.com'];
-function setup() {
+function setup(push = null) {
   const files = new Map(), state = { clock: Date.now() };
   const users = [{ email: A, name: 'Ann' }, { email: B, name: 'Ben' }, { email: C, name: 'Cat' }];
   const svc = createCommunityService({
     b2Ready: () => true, getJson: async k => structuredClone(files.get(k) ?? null), putJson: async (k, v) => { files.set(k, structuredClone(v)); },
     putObject: async () => {}, listUsers: async () => users, userOf: async req => users.find(u => u.email === req.headers.authorization) || null,
-    json: (res, code, body) => { res.code = code; res.body = body; }, readBody: async req => req.body || {}, cors: () => ({}), now: () => state.clock, env: {}
+    json: (res, code, body) => { res.code = code; res.body = body; }, readBody: async req => req.body || {}, cors: () => ({}), now: () => state.clock, env: {}, push
   });
   const call = async (who, method, path, body) => {
     const res = {};
@@ -59,4 +59,41 @@ test('a call holds a limited number of people and one device for each', () => {
   assert.throws(() => rooms.join({ id: 'late', name: 'L' }, scope, {}), /full/);
   assert.equal(rooms.join({ id: 'u0', name: 'U' }, scope, {}).peers.length, CALL_LIMIT - 1);
   assert.equal(iceServersFrom({ TURN_URLS: 'turn:t.example', TURN_USERNAME: 'u', TURN_CREDENTIAL: 'p' }).length, 2);
+});
+
+test('a direct call rings the other person, then says it was missed only if nobody answered', () => {
+  const rang = [], missed = [];
+  const rooms = createCallRooms({ emit: () => {}, onRing: r => rang.push(r), onMissed: r => missed.push(r) });
+  const scope = { key: 'dm:a|b', type: 'dm', audience: ['a', 'b'] };
+  const a = { id: 'a', name: 'Ann' }, b = { id: 'b', name: 'Ben' };
+  let one = rooms.join(a, scope, {});
+  assert.equal(rang.length, 1);
+  assert.equal(rang[0].to, 'b');
+  rooms.leave(a, one);
+  assert.equal(missed.length, 1);
+  one = rooms.join(a, scope, {});
+  rooms.decline(b, one);
+  rooms.leave(a, one);
+  assert.equal(missed.length, 1);
+  one = rooms.join(a, scope, {});
+  const two = rooms.join(b, scope, {});
+  rooms.leave(a, one); rooms.leave(b, two);
+  assert.equal(missed.length, 1);
+  assert.equal(rang.length, 3);
+});
+
+test('a call sends a notification to the other person’s devices', async () => {
+  const sent = [];
+  const s = setup({ has: async () => true, send: async (email, payload) => sent.push({ email, ...payload }) });
+  await s.friend(A, B);
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+  sent.length = 0;
+  const a = (await s.call(A, 'POST', '/calls/join', { scopeType: 'dm', to: uid(B), media: { audio: true } })).body;
+  await settle();
+  assert.deepEqual([sent[0].email, sent[0].kind, sent[0].title, sent[0].ttl], [B, 'call', 'Ann is calling', 45]);
+  assert.match(sent[0].url, /^community\.html#dm=u-.+&call=1$/);
+  await s.call(A, 'POST', '/calls/leave', a);
+  await settle();
+  assert.deepEqual([sent[1].email, sent[1].title, sent[1].tag], [B, 'Missed call', sent[0].tag]);
 });

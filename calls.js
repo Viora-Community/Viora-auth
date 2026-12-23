@@ -16,7 +16,7 @@ export function iceServersFrom(env = {}) {
   return list;
 }
 
-export function createCallRooms({ emit, now = () => Date.now(), newId = () => crypto.randomUUID(), iceServers = iceServersFrom() }) {
+export function createCallRooms({ emit, now = () => Date.now(), newId = () => crypto.randomUUID(), iceServers = iceServersFrom(), onRing = () => {}, onMissed = () => {} }) {
   const rooms = new Map(); // scope key -> room
 
   const view = room => ({
@@ -30,7 +30,10 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
   function remove(room, peerId) {
     if (!room.peers.delete(peerId)) return;
     announce(room);
-    if (!room.peers.size) rooms.delete(room.scope.key);
+    if (room.peers.size) return;
+    rooms.delete(room.scope.key);
+    // A direct call that ended before anyone picked up or turned it down.
+    if (room.ring && !room.answered) onMissed(room.ring);
   }
   function sweep() {
     for (const room of [...rooms.values()]) for (const peer of [...room.peers.values()]) if (now() - peer.seen > STALE_AFTER) remove(room, peer.peerId);
@@ -54,9 +57,16 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
       if (room.peers.size >= CALL_LIMIT) throw fail(409, `This call is full (${CALL_LIMIT} people).`);
       const peerId = newId();
       const others = [...room.peers.values()].map(p => ({ peerId: p.peerId, user: p.user, media: p.media }));
+      if (others.length) room.answered = true;
       room.peers.set(peerId, { peerId, user: { id: me.id, name: me.name, avatar: me.avatar || '' }, media: flags(body?.media), seen: now(), request: scope.request });
       announce(room);
-      if (started && scope.type === 'dm') emit(scope.audience.filter(id => id !== me.id), 'call-ring', { ...view(room), from: { id: me.id, name: me.name, avatar: me.avatar || '' }, video: !!body?.media?.video });
+      if (started && scope.type === 'dm') {
+        const from = { id: me.id, name: me.name, avatar: me.avatar || '' }, video = !!body?.media?.video;
+        const others = scope.audience.filter(id => id !== me.id);
+        room.ring = { from, to: others[0], video };
+        emit(others, 'call-ring', { ...view(room), from, video });
+        onRing(room.ring); // reaches devices where Viora is closed
+      }
       return { room: room.id, peerId, peers: others, iceServers };
     },
     signal(me, body) {
@@ -76,6 +86,7 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
       const scope = await stillAllowed(peer.request);
       if (!scope) {
         room.scope = { ...room.scope, audience: room.scope.audience.filter(id => id !== me.id) }; // no more updates for them
+        room.ring = null;
         remove(room, peer.peerId);
         throw fail(403, 'You can no longer be in this call.');
       }
@@ -92,7 +103,10 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
     },
     decline(me, body) {
       const room = byId(String(body?.room || ''));
-      if (room && room.scope.type === 'dm' && room.scope.audience.includes(me.id)) emit(room.scope.audience.filter(id => id !== me.id), 'call-declined', { room: room.id });
+      if (room && room.scope.type === 'dm' && room.scope.audience.includes(me.id)) {
+        room.answered = true;
+        emit(room.scope.audience.filter(id => id !== me.id), 'call-declined', { room: room.id });
+      }
       return { ok: true };
     },
     /* Calls this person may join right now, for when the page is opened during one. */

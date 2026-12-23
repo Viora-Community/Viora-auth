@@ -37,6 +37,7 @@ const FILE_TYPES = {
 };
 const NOTIFY_PREF = { message: 'messages', mention: 'mentions', friend: 'friends', friend_request: 'friends', friend_accepted: 'friends', community: 'invites', community_invite: 'invites', ai: 'ai', reminder: 'reminders', system: 'messages' };
 
+const NO_ANSWER_SECONDS = 45; // how long a caller's browser keeps ringing
 const clean = (value, max = 500) => String(value ?? '').replace(/\u0000/g, '').trim().slice(0, max);
 function cleanDesign(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -1765,7 +1766,26 @@ export function createCommunityService(deps) {
   function httpError(status, message) { const error = new Error(message); error.status = status; return error; }
 
   /* ---------- calls ---------- */
-  const calls = createCallRooms({ emit, now, iceServers: iceServersFrom(deps.env || process.env) });
+  const calls = createCallRooms({ emit, now, iceServers: iceServersFrom(deps.env || process.env),
+    onRing: ring => callPush(ring), onMissed: ring => callPush(ring, true) });
+  /* Makes the other person's phone or computer alert them, even with Viora closed. */
+  function callPush({ from, to, video }, missed = false) {
+    if (!deps.push) return;
+    (async () => {
+      const email = (await resolveUser(to))?.email;
+      if (!email || !(await deps.push.has(email))) return;
+      const { settings } = await getUser(to);
+      if (settings.notifications[NOTIFY_PREF.message] === false || settings.muted?.includes('u-' + from.id)) return;
+      if (!rate(to + '|' + from.id, missed ? 'missed-call' : 'ring', 6, 60e3)) return;
+      const chat = 'community.html#' + new URLSearchParams({ dm: 'u-' + from.id });
+      const name = clean(from.name, 60) || 'Someone';
+      // Both use one tag, so "Missed call" takes the place of the ringing notification.
+      const tag = 'viora-call-' + from.id;
+      await deps.push.send(email, missed
+        ? { kind: 'community', title: 'Missed call', body: name + ' tried to call you.', tag, url: chat }
+        : { kind: 'call', title: name + ' is calling', body: `Incoming ${video ? 'video' : 'voice'} call. Tap to answer.`, tag, url: chat + '&call=1', ttl: NO_ANSWER_SECONDS });
+    })().catch(error => console.warn('[community] call notification failed', error?.message || error));
+  }
   /* Channel calls are open to whoever can see the channel; direct calls only to friends who have not blocked each other. */
   async function callScope(me, body) {
     if (body?.scopeType === 'channel') {
