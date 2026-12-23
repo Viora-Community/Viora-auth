@@ -1904,6 +1904,7 @@ const within = (promise, ms, label) => {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 };
 const PERSONAL_LOOKUP_MS = 1500;
+const PICTURES_MAX_MS = 4000; // how long an answer's end waits for its pictures
 const answerCache = new Map(); // email -> { answers, at }; keeps chat from reading B2 on every message
 async function cachedAnswers(email) {
   if (!b2Ready()) return null;
@@ -2197,6 +2198,8 @@ async function chat(req, res, user) {
   const b = await readBody(req, 16e6), a = ASSIST[b.assistant];
   if (!a || !Array.isArray(b.messages) || !b.messages.length) return json(res, 400, { error: 'Bad request.' });
   const dupKey = user.email + '|' + b.assistant + (b.think === true ? '|think|' : '|') + crypto.createHash('sha1').update(JSON.stringify(b.messages.slice(-3).map(m => [m && m.role, String(m && m.content || '').slice(0, 2000)]))).digest('hex');
+  /* Started first so it runs while credits are checked, instead of after them. */
+  const profileRead = cachedAnswers(user.email).catch(e => { console.error('profile lookup failed:', e?.message || e); return null; });
   /* Credits: priced on the server from this request's shape (assistant, research depth, Think mode, attachments) and
      charged once here, however many internal model calls (classifier, research, review, retries) the answer needs.
      If no answer is delivered the credits are returned when the response closes. */
@@ -2347,7 +2350,7 @@ async function chat(req, res, user) {
     sys += '\n\n' + (shared ? locationPrompt(shared) : NO_LOCATION_PROMPT);
   }
   // Both storage lookups start together and share one short time limit.
-  const aboutLookup = within(cachedAnswers(user.email), PERSONAL_LOOKUP_MS, 'profile lookup');
+  const aboutLookup = within(profileRead, PERSONAL_LOOKUP_MS, 'profile lookup');
   // Answers from the sign-up questions, stored in Backblaze. Fixed labels only, so this is safe, but still background data.
   try {
     const about = profileText(await aboutLookup);
@@ -2580,14 +2583,30 @@ async function chat(req, res, user) {
     'X-Accel-Buffering': 'no',
     ...cors()
   });
-  /* Pictures go out first, once. Searching never holds the answer for long: after four seconds the person is told it is unavailable. */
+  /* Pictures go out once. They lead the answer when the search is quick; otherwise the words start and the pictures follow
+     between two stream events, or just before the end. Text is never held for long by a picture search. */
+  let picturesPending = !!imageJob;
+  const picturesDeadline = Date.now() + PICTURES_MAX_MS;
+  const writePictures = outcome => {
+    if (!picturesPending) return;
+    picturesPending = false;
+    if (outcome && !res.destroyed && !clientGone) res.write('data: ' + JSON.stringify({ viora_images: imageEvent(outcome) }) + '\n\n');
+  };
+  const picturesWithin = async ms => {
+    let timer;
+    await Promise.race([imageJob, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+    clearTimeout(timer);
+    if (imageSettled) writePictures(imageOutcome);
+  };
+  /* Before the stream ends: wait out what is left, then say the pictures did not come. */
+  const finishPictures = async () => {
+    if (!picturesPending) return;
+    await picturesWithin(Math.max(0, picturesDeadline - Date.now()));
+    writePictures(imagePlan.decision === 'yes' ? { state: 'unavailable', provider: '', images: [], query: imagePlan.query } : null);
+  };
   if (imageJob) {
     if (!imageSettled && imagePlan.decision === 'yes') res.write('data: ' + JSON.stringify({ viora_images: { state: 'searching', query: imagePlan.query, images: [] } }) + '\n\n');
-    let timer;
-    const late = new Promise(resolve => { timer = setTimeout(() => resolve(imagePlan.decision === 'yes' ? { state: 'unavailable', provider: '', images: [], query: imagePlan.query } : null), 4000); });
-    const outcome = imageSettled ? imageOutcome : await Promise.race([imageJob, late]);
-    clearTimeout(timer);
-    if (outcome && !res.destroyed && !clientGone) res.write('data: ' + JSON.stringify({ viora_images: imageEvent(outcome) }) + '\n\n');
+    await picturesWithin(imagePlan.decision === 'yes' ? 1200 : 300);
   }
   if (shouldResearch) {
     res.write('data: ' + JSON.stringify({
@@ -2614,16 +2633,25 @@ async function chat(req, res, user) {
       const completion = createSseCompletionTracker();
       const decoder = new TextDecoder();
       const stripper = thinkPlan.applied ? createReasoningStripper() : null;
+      let tail = '\n\n'; // what was last sent, so pictures are only slipped in between two events
       for await (const chunk of bodyIter) {
         if (res.destroyed || clientGone) break;
         const piece = decoder.decode(chunk, { stream: true });
         completion.push(piece);
         const forward = stripper ? stripper.push(piece) : chunk;
-        if (forward.length && !res.write(forward)) await new Promise(resolve => res.once('drain', resolve));
+        if (!forward.length) continue;
+        const sent = typeof forward === 'string' ? forward : piece;
+        if (picturesPending && /\n\r?\n$/.test(tail)) {
+          if (sent.includes('[DONE]')) await finishPictures();
+          else if (imageSettled) writePictures(imageOutcome);
+        }
+        tail = (tail + sent).slice(-4);
+        if (!res.write(forward)) await new Promise(resolve => res.once('drain', resolve));
       }
       completion.push(decoder.decode());
       if (stripper && !res.destroyed && !clientGone) { const rest = stripper.flush(); if (rest) res.write(rest); }
       if (res.destroyed || clientGone) return;
+      await finishPictures();
       if (!completion.finish()) {
         reportProgress('incomplete', 'The AI provider stream ended before a completion marker');
         await write('data: ' + JSON.stringify({ viora_incomplete: { message: 'The provider stream ended before the answer was complete.' } }) + '\n\n');
@@ -2655,7 +2683,9 @@ async function chat(req, res, user) {
       if (isDone) return;
       const outEvent = thinkPlan.applied ? stripReasoningFromEvent(event) : event;
       if (!outEvent) return true;
-      return write(outEvent + separator);
+      const sent = await write(outEvent + separator);
+      if (sent && picturesPending && imageSettled && separator) writePictures(imageOutcome);
+      return sent;
     };
     for await (const chunk of bodyIter) {
       if (res.destroyed || clientGone) break;
@@ -2674,6 +2704,7 @@ async function chat(req, res, user) {
     completion.push(decoder.decode());
     if (pending.trim() && !res.destroyed && !clientGone) await forwardEvent(pending, '');
     if (res.destroyed || clientGone) return;
+    await finishPictures();
     if (!completion.finish()) {
       reportProgress('incomplete', 'The AI provider stream ended before a completion marker');
       await write('data: ' + JSON.stringify({ viora_incomplete: { message: 'The provider stream ended before the answer was complete.' } }) + '\n\n');

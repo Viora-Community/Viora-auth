@@ -30,6 +30,7 @@ function startMockProvider() {
     res.write(sse({ choices: [{ delta: { content: 'Here is ' } }] }));
     res.write(sse({ choices: [{ delta: { content: 'the answer.' } }] }));
     res.write(sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+    if (/slowcase/.test(user)) await new Promise(r => setTimeout(r, 100)); // the end marker arrives on its own, as from a real model
     res.end('data: [DONE]\n\n');
   });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, calls, close: () => server.close() })));
@@ -102,6 +103,14 @@ test('pictures in chat answers, over the real server', { timeout: 120000 }, asyn
   await t.test('"What is recursion?" asks the model, which says no, so there is no event', async () => {
     const r = await chat(base, 'cy@example.test', 'What is recursion?');
     assert.equal(r.images.length, 0); assert.equal(r.answer, 'Here is the answer.'); assert.equal(r.done, true);
+  });
+
+  await t.test('a slow picture search does not hold back the words; the pictures follow them', async () => {
+    const r = await chat(base, 'cy@example.test', 'Show me a slowcase rocket.');
+    assert.equal(r.answer, 'Here is the answer.'); assert.equal(r.done, true);
+    assert.equal(r.images[0].state, 'searching'); assert.equal(r.final.state, 'ready');
+    assert.equal(r.imagesBeforeText, false);
+    assert.ok(r.text.indexOf('"state":"ready"') < r.text.indexOf('[DONE]'), 'sent before the stream is marked finished');
   });
 
   await t.test('a failing provider is reported as unavailable with no pictures, and the answer is unaffected', async () => {

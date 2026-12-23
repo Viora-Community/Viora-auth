@@ -9,6 +9,7 @@ globalThis.fetch = async (input, init = {}) => {
   if (url.hostname === 'api.search.brave.com' && url.pathname === '/res/v1/images/search') {
     if (init.headers?.['X-Subscription-Token'] !== 'test-brave-key') return json({}, 401);
     const q = url.searchParams.get('q') || '';
+    if (/slowcase/.test(q)) await new Promise(r => setTimeout(r, 2500));
     if (/failcase|bravefail/.test(q)) return json({}, 500);
     if (/emptycase/.test(q)) return json({ results: [] });
     return json({ results: [1, 2, 3].map(n => ({
