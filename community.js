@@ -30,6 +30,9 @@ const VIDEO_TYPES = {
   'video/webm': { ext: 'webm', magic: b => b.length > 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
 };
 const FILE_TYPES = {
+  // Voice messages.
+  'audio/webm': { ext: 'weba', magic: b => b.length > 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 },
+  'audio/mp4': { ext: 'm4a', magic: b => b.length > 12 && b.toString('ascii', 4, 8) === 'ftyp' },
   'application/pdf': { ext: 'pdf', magic: b => b.toString('ascii', 0, 4) === '%PDF' },
   'text/plain': { ext: 'txt', magic: () => true, text: true },
   'text/markdown': { ext: 'md', magic: () => true, text: true },
@@ -1295,7 +1298,7 @@ export function createCommunityService(deps) {
     await putObject('community/media/' + key, bytes, contentType);
     return { key, name: clean(body.name, 160), contentType, size: bytes.length, url: mediaUrl(key) };
   }
-  const EXT_TYPES = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', pdf: 'application/pdf', txt: 'text/plain; charset=utf-8', md: 'text/markdown; charset=utf-8', zip: 'application/zip', mp4: 'video/mp4', webm: 'video/webm' };
+  const EXT_TYPES = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', pdf: 'application/pdf', txt: 'text/plain; charset=utf-8', md: 'text/markdown; charset=utf-8', zip: 'application/zip', mp4: 'video/mp4', webm: 'video/webm', weba: 'audio/webm', m4a: 'audio/mp4' };
   async function serveMedia(req, res, u) {
     const rest = decodeURIComponent(u.pathname.slice((API + '/media/').length));
     if (!/^(?:channel|dm|icon|banner)\//.test(rest) || rest.includes('..')) return json(res, 404, { error: 'File not found.' });
