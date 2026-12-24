@@ -147,7 +147,9 @@ const SPEAK_CHUNKS_PER_CHARGE = 25;
 const speakLimited = (k) => { const n = Date.now(), a = (speakHits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); speakHits.set(k, a); return a.length > 120; };
 const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS', 'Access-Control-Expose-Headers': 'X-Viora-Credits', 'Vary': 'Origin' });
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', ...cors() }); res.end(JSON.stringify(obj)); };
-const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0, b = ''; req.on('data', (c) => { n += c.length; if (n > max) { no(new Error('too big')); req.destroy(); } else b += c; }); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch { no(new Error('bad json')); } }); req.on('error', no); });
+/* A request body that cannot be used is the sender's mistake (400 or 413), not a server error. */
+const bodyError = (status, message) => Object.assign(new Error(message), { status });
+const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0, b = ''; req.on('data', (c) => { n += c.length; if (n > max) { no(bodyError(413, 'That request is too large.')); req.destroy(); } else b += c; }); req.on('end', () => { let data; try { data = JSON.parse(b || '{}'); } catch {} if (data && typeof data === 'object') ok(data); else no(bodyError(400, 'That request could not be read.')); }); req.on('error', no); });
 const accountAuthCache = new Map();
 async function accountAllowed(email, accountId = null, sv = 0) {
   if (!b2Ready()) return true;
@@ -2196,7 +2198,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
 
 async function chat(req, res, user) {
   const b = await readBody(req, 16e6), a = ASSIST[b.assistant];
-  if (!a || !Array.isArray(b.messages) || !b.messages.length) return json(res, 400, { error: 'Bad request.' });
+  if (!a || !Array.isArray(b.messages) || !b.messages.length || !b.messages.every(m => m && typeof m === 'object')) return json(res, 400, { error: 'Bad request.' });
   const dupKey = user.email + '|' + b.assistant + (b.think === true ? '|think|' : '|') + crypto.createHash('sha1').update(JSON.stringify(b.messages.slice(-3).map(m => [m && m.role, String(m && m.content || '').slice(0, 2000)]))).digest('hex');
   /* Started first so it runs while credits are checked, instead of after them. */
   const profileRead = cachedAnswers(user.email).catch(e => { console.error('profile lookup failed:', e?.message || e); return null; });
@@ -3561,6 +3563,7 @@ http.createServer(async (req, res) => {
     }
 
     if (!res.destroyed && !res.writableEnded) {
+      if (e?.status === 400 || e?.status === 413) return json(res, e.status, { error: e.message });
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', ...cors() });
       res.end('Server error');
     }
