@@ -39,6 +39,7 @@ async function fakeNvidia() {
     if (state.rejectNoThink && parsed.chat_template_kwargs) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"unknown chat_template_kwargs"}'); }
     if (state.mode === 'fail') { res.writeHead(500, { 'Content-Type': 'application/json' }); return res.end('{"error":"boom"}'); }
     if (state.delayMs) await new Promise(r => setTimeout(r, state.delayMs));
+    if (state.slowModel && parsed.model === state.slowModel) await new Promise(r => setTimeout(r, 20000));
     if (state.checkDelayMs && !parsed.stream) await new Promise(r => setTimeout(r, state.checkDelayMs));
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Hello from the test model. ' } }] }) + '\n\n');
@@ -120,5 +121,19 @@ test('Flash does not wait long to hear whether a factual question needs the web'
     assert.doesNotMatch(r.text, /viora_sources/, 'no slow web search as a fallback');
     const check = s.nv.state.bodies.find(b => !b.stream && b.max_tokens === 140);
     assert.deepEqual(check.chat_template_kwargs, { enable_thinking: false });
+  } finally { s.stop(); }
+});
+
+test('a stalled first model does not hold up "hi": the backup model answers', { timeout: 60000 }, async () => {
+  const s = await start({ CREDITS_DEFAULT_ALLOWANCE: '50' });
+  try {
+    const user = await s.signup('quick@example.test', 'Quick');
+    s.nv.state.slowModel = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+    const began = Date.now();
+    const r = await s.ask(user, { messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(r.status, 200); assert.match(r.text, /All good/);
+    assert.ok(Date.now() - began < 5500, 'did not sit out the stall');
+    const asked = s.nv.state.bodies.filter(b => b.stream).map(b => b.model);
+    assert.equal(asked.length, 2); assert.notEqual(asked[1], s.nv.state.slowModel);
   } finally { s.stop(); }
 });

@@ -1909,6 +1909,11 @@ const PERSONAL_LOOKUP_MS = 1500;
 const FLASH_CHECK_MS = 1200; // longest Flash waits to hear whether a factual question needs the web
 const FLASH_PAGE_MS = 2000;  // longest Flash waits for one web page
 const SEARCH_STALL_MS = 15000; // the same for Pro Search, whose larger model is slower to start
+const FLASH_HEDGE_MS = 3000;  // Flash also asks its backup model if the first has written nothing by then
+const SEARCH_HEDGE_MS = 8000; // the same for Pro Search
+const OTHER_MODEL_WON = 'other-model-won';
+const SLOW_START_MS = 5000;   // waits longer than this are explained to the person
+const SMALL_TALK = /^(hi+|hey+|hello+|hiya|yo|sup|howdy|good (morning|afternoon|evening|night)|thanks?( you)?|thank u|how are you|what'?s up)([ ,]+(there|viora|flash))?[\s!.?]*$/i;
 const FLASH_STALL_MS = 6000; // Flash moves to its backup model if the first has not started by then
 const PICTURES_MAX_MS = 4000; // how long an answer's end waits for its pictures
 const answerCache = new Map(); // email -> { answers, at }; keeps chat from reading B2 on every message
@@ -2203,6 +2208,9 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
 async function chat(req, res, user) {
   const b = await readBody(req, 16e6), a = ASSIST[b.assistant];
   if (!a || !Array.isArray(b.messages) || !b.messages.length || !b.messages.every(m => m && typeof m === 'object')) return json(res, 400, { error: 'Bad request.' });
+  const began = Date.now(), marks = {}; // where the wait before the first word goes
+  /* A plain greeting or thank-you needs nothing looked up. */
+  const smallTalk = b.assistant === 'flash' && !b.page && !b.images?.length && !b.video && !b.audio && SMALL_TALK.test(String(b.messages.at(-1)?.content || '').trim());
   const dupKey = user.email + '|' + b.assistant + (b.think === true ? '|think|' : '|') + crypto.createHash('sha1').update(JSON.stringify(b.messages.slice(-3).map(m => [m && m.role, String(m && m.content || '').slice(0, 2000)]))).digest('hex');
   /* Started first so it runs while credits are checked, instead of after them. */
   const profileRead = cachedAnswers(user.email).catch(e => { console.error('profile lookup failed:', e?.message || e); return null; });
@@ -2211,6 +2219,7 @@ async function chat(req, res, user) {
      If no answer is delivered the credits are returned when the response closes. */
   const charged = await chargeCredits(req, res, user, { feature: b.assistant, cost: config => creditsChatCost(b, config).cost, requestId: b.creditRequestId, detail: { assistant: b.assistant, think: b.think === true, research: b.researchMode === 'deep' ? 'deep' : undefined } });
   if (!charged) return;
+  marks.account = Date.now() - began;
   earnRewardsOnDelivery(res, user, b);
   const dupStarted = inflightChats.get(dupKey);
   if (dupStarted && Date.now() - dupStarted.at < 4000) return json(res, 409, { error: 'This message is already being answered.' });
@@ -2363,7 +2372,7 @@ async function chat(req, res, user) {
     sys += '\n\n' + (shared ? locationPrompt(shared) : NO_LOCATION_PROMPT);
   }
   // Both storage lookups start together and share one short time limit.
-  const aboutLookup = within(profileRead, PERSONAL_LOOKUP_MS, 'profile lookup');
+  const aboutLookup = smallTalk ? Promise.resolve(null) : within(profileRead, PERSONAL_LOOKUP_MS, 'profile lookup');
   // Answers from the sign-up questions, stored in Backblaze. Fixed labels only, so this is safe, but still background data.
   try {
     const about = profileText(await aboutLookup);
@@ -2501,10 +2510,10 @@ async function chat(req, res, user) {
       : [...new Set(thinkPlan.chain)];
   if (b.assistant === 'humanize') return await humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig: a, thinkPlan, levelPlan, requestCtl, clientGone });
   /* Connected apps (plugins): used when the message is about an app the person connected, or names one they have not (then they get a Connect button). */
-  if (LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !videoRequested && !audioRequested && !visionRequested) {
+  if (!smallTalk && LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !videoRequested && !audioRequested && !visionRequested) {
     const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
     if (typeof lastUser?.content === 'string') {
-      const available = await plugins.chatPlugins(user).catch(() => []);
+      const available = await within(plugins.chatPlugins(user), PERSONAL_LOOKUP_MS, 'connected apps lookup').catch(e => { console.warn(e?.message || e); return []; });
       const wanted = selectPlugins(available, msgs, { wantsLinux: linuxEngine.configured && likelyNeedsLinux(lastUser.content) });
       if (wanted.length) return await pluginChat({ res, user, sys, msgs, modelChain: pluginChain(msgs, modelChain, ASSIST.flash.chain, { keep: thinkPlan.applied || b.assistant === 'math' }), key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: wanted });
     }
@@ -2518,18 +2527,18 @@ async function chat(req, res, user) {
   }
   let lastProviderStatus = 0, sawEmptyAnswer = false, bodyIter = null;
   let selectedModel = '';
-  // Keep fallback attempts bounded: a slow first model must not make every
-  // subsequent model wait another full 30 seconds.
-  for (const model of modelChain) {
-    if (clientGone) break;
+  /* Keep fallback attempts bounded: a slow first model must not make every subsequent model wait another full 30 seconds.
+     For quick answers the backup model is also started when the first one is merely slow, and whichever writes first is used. */
+  /* Pro Search thinks silently only when asked to (Think, Max, Ultra). On long source lists it otherwise made people
+     wait, or used up the whole answer budget before writing a word. */
+  const quickSearch = FLASH_FAST && b.assistant === 'search' && !thinkPlan.applied && !levelPlan.review && !videoRequested && !audioRequested && !visionRequested;
+  const hedgeMs = fastLane ? FLASH_HEDGE_MS : quickSearch ? SEARCH_HEDGE_MS : 0;
+  const askModel = async (model, providerCtl) => {
+    const dropped = () => providerCtl.signal.reason === OTHER_MODEL_WON;
     try {
       // Bound time to provider headers, then let the frontend's stream-stall
       // timeout govern generation. AbortSignal.timeout() on fetch also aborts
       // the response body, which can cut off an otherwise healthy long answer.
-      const providerCtl = new AbortController();
-      /* Pro Search thinks silently only when asked to (Think, Max, Ultra). On long source lists it otherwise made people
-         wait, or used up the whole answer budget before writing a word. */
-      const quickSearch = FLASH_FAST && b.assistant === 'search' && !thinkPlan.applied && !levelPlan.review && !videoRequested && !audioRequested && !visionRequested;
       const hasSpare = (fastLane || quickSearch) && model !== modelChain.at(-1); // another model is waiting, so do not sit on a stalled one
       const stallMs = quickSearch ? SEARCH_STALL_MS : FLASH_STALL_MS;
       const providerTimer = setTimeout(
@@ -2568,21 +2577,45 @@ async function chat(req, res, user) {
         /* A model that answers 200 but writes nothing (or only hidden reasoning) is a failure, not a reply: look at the
            first part of the stream before committing, and move on to the next model if there is no answer text. */
         const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : hasSpare ? stallMs * 2 : 30000 });
-        if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); modelFail(model, attempt.status || 0); continue; }
-        bodyIter = replayStream(peek);
-        r = attempt;
-        selectedModel = model;
-        console.info(`AI provider selected: ${model}`);
-        break;
+        if (dropped()) return { model };
+        if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); modelFail(model, attempt.status || 0); return { model }; }
+        return { model, attempt, peek };
       }
       lastProviderStatus = attempt.status;
       modelFail(model, attempt.status);
       const detail = (await attempt.text().catch(() => '')).slice(0, 500).replace(/[\r\n]+/g, ' ');
       console.warn(`AI model ${model} returned HTTP ${attempt.status}${detail ? ': ' + detail : ''}`);
     } catch (e) {
-      console.warn(`AI model ${model} failed: ${e?.name || 'Error'}${e?.message ? ' — ' + e.message : ''}`);
-      modelFail(model, 0);
+      if (!dropped()) {
+        console.warn(`AI model ${model} failed: ${e?.name || 'Error'}${e?.message ? ' — ' + e.message : ''}`);
+        modelFail(model, 0);
+      }
     }
+    return { model };
+  };
+  marks.ready = Date.now() - began;
+  const running = new Map(); // model -> { done, ctl }
+  let next = 0;
+  const startNext = () => {
+    const model = modelChain[next++], ctl = new AbortController();
+    running.set(model, { ctl, done: askModel(model, ctl) });
+  };
+  while (!clientGone && (running.size || next < modelChain.length)) {
+    if (!running.size) startNext();
+    const waiting = [...running.values()].map(x => x.done);
+    let hedgeTimer;
+    if (hedgeMs && running.size === 1 && next < modelChain.length) waiting.push(new Promise(resolve => { hedgeTimer = setTimeout(resolve, hedgeMs, { hedge: true }); }));
+    const result = await Promise.race(waiting);
+    clearTimeout(hedgeTimer);
+    if (result.hedge) { startNext(); continue; }
+    running.delete(result.model);
+    if (!result.attempt) continue;
+    for (const other of running.values()) other.ctl.abort(OTHER_MODEL_WON);
+    bodyIter = replayStream(result.peek);
+    r = result.attempt;
+    selectedModel = result.model;
+    console.info(`AI provider selected: ${result.model}`);
+    break;
   }
   if (clientGone) return;
   if (!r) {
@@ -2603,6 +2636,10 @@ async function chat(req, res, user) {
     'X-Accel-Buffering': 'no',
     ...cors()
   });
+  /* A slow start says where the time went, in the log and under the answer. */
+  const waited = Date.now() - began;
+  console.info(`[speed] ${b.assistant}: first words after ${waited} ms (account ${marks.account} ms, preparing ${marks.ready - marks.account} ms, model ${waited - marks.ready} ms)`);
+  if (waited > SLOW_START_MS) res.write('data: ' + JSON.stringify({ viora_speed: { total: waited, account: marks.account, prepare: marks.ready - marks.account, model: waited - marks.ready } }) + '\n\n');
   /* Pictures go out once. They lead the answer when the search is quick; otherwise the words start and the pictures follow
      between two stream events, or just before the end. Text is never held for long by a picture search. */
   let picturesPending = !!imageJob;
