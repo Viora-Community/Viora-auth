@@ -1906,6 +1906,9 @@ const within = (promise, ms, label) => {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 };
 const PERSONAL_LOOKUP_MS = 1500;
+const FLASH_CHECK_MS = 1200; // longest Flash waits to hear whether a factual question needs the web
+const FLASH_PAGE_MS = 2000;  // longest Flash waits for one web page
+const FLASH_STALL_MS = 6000; // Flash moves to its backup model if the first has not started by then
 const PICTURES_MAX_MS = 4000; // how long an answer's end waits for its pictures
 const answerCache = new Map(); // email -> { answers, at }; keeps chat from reading B2 on every message
 async function cachedAnswers(email) {
@@ -2265,12 +2268,19 @@ async function chat(req, res, user) {
   /* What the person wants (fix, shorten, continue, ...): read locally first; a model is asked only when the message is
      genuinely ambiguous and points back at earlier content, so ordinary messages never pay for a second call. */
   let intent = b.assistant === 'humanize' ? null : heuristicIntent(lastUserText, { hasHistory: msgs.length > 1 });
-  const completeClassifier = async (messages) => {
-    const response = await fetch(`${NV}/chat/completions`, {
+  /* Everyday Flash (no Think, Max, Ultra or media): short waits and no second pass, so the answer starts and finishes sooner. */
+  const fastLane = FLASH_FAST && b.assistant === 'flash' && !thinkPlan.applied && !levelPlan.review && !visionRequested && !videoRequested && !audioRequested;
+  /* These small yes/no questions need no silent thinking either; with it on, they were slow and could run out of words. */
+  const completeClassifier = async (messages, timeoutMs = fastLane ? FLASH_CHECK_MS : 4000) => {
+    const model = ASSIST.flash.chain[0];
+    const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), requestCtl.signal]);
+    const send = extra => fetch(`${NV}/chat/completions`, {
       method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: ASSIST.flash.chain[0], messages, temperature: 0, max_tokens: 140, stream: false }),
-      signal: AbortSignal.any([AbortSignal.timeout(4000), requestCtl.signal])
+      body: JSON.stringify({ model, messages, temperature: 0, max_tokens: 140, stream: false, ...extra }), signal
     });
+    const extra = quickKwargs(model);
+    let response = await send(extra);
+    if (response.status === 400 && extra.chat_template_kwargs) { noThinkRejected.add(model); response = await send({}); }
     if (!response.ok) throw new Error('classification model HTTP ' + response.status);
     return (await response.json()).choices?.[0]?.message?.content || '';
   };
@@ -2282,7 +2292,7 @@ async function chat(req, res, user) {
   const imageJob = imagePlan.decision === 'no' ? null : (async () => {
     let query = imagePlan.query;
     if (imagePlan.decision === 'maybe') {
-      const verdict = await decideImages(messages => completeClassifier(messages), plainMsgs, imagePlan);
+      const verdict = await decideImages(messages => completeClassifier(messages, 4000), /* pictures never hold the text */ plainMsgs, imagePlan);
       if (!verdict.show) return null;
       query = verdict.query;
     }
@@ -2377,6 +2387,7 @@ async function chat(req, res, user) {
   if (researchDecisionPromise) {
     const modelDecision = await researchDecisionPromise;
     if (modelDecision) finalResearchPlan = modelDecision;
+    else if (fastLane) finalResearchPlan = { decision: 'direct', query: '' }; // Flash answers rather than wait for a search it may not need
     else {
       console.warn('research intent classifier unavailable; searching to verify the ambiguous factual request');
       finalResearchPlan = { decision: 'search', query: '' };
@@ -2417,7 +2428,8 @@ async function chat(req, res, user) {
     if (clientGone) return;
     if (sources.length) {
       const fetchStartedAt = Date.now();
-      const { pageLimit: pageFetchLimit, pageChars: pageCharLimit, pageTimeoutMs } = researchLimits(activeResearchMode);
+      const limits = researchLimits(activeResearchMode), pageCharLimit = limits.pageChars;
+      const pageFetchLimit = fastLane ? Math.min(3, limits.pageLimit) : limits.pageLimit, pageTimeoutMs = fastLane ? FLASH_PAGE_MS : limits.pageTimeoutMs;
       pagesAttempted = Math.min(pageFetchLimit, sources.length);
       progress('pages', 'Opening up to ' + Math.min(pageFetchLimit, sources.length) + ' relevant pages');
       const readSource = async source => {
@@ -2441,7 +2453,7 @@ async function chat(req, res, user) {
       const wave = async (list) => Promise.all(list.map(source => readSource(source)));
       const first = await wave(sources.slice(0, pageFetchLimit));
       let rest = sources.slice(pageFetchLimit).map(source => ({ ...source, pageFetched: false, pageFetchStatus: 'not attempted because the page-read limit was reached' }));
-      if (fetchedPages < Math.min(2, pageFetchLimit) && rest.length && !requestCtl.signal.aborted) {
+      if (fetchedPages < Math.min(fastLane ? 1 : 2, pageFetchLimit) && rest.length && !requestCtl.signal.aborted) {
         const extra = rest.slice(0, pageFetchLimit);
         pagesAttempted += extra.length;
         const retried = await wave(extra.map(({ pageFetched, pageFetchStatus, ...source }) => source));
@@ -2514,9 +2526,10 @@ async function chat(req, res, user) {
       // timeout govern generation. AbortSignal.timeout() on fetch also aborts
       // the response body, which can cut off an otherwise healthy long answer.
       const providerCtl = new AbortController();
+      const hasSpare = fastLane && model !== modelChain.at(-1); // another model is waiting, so do not sit on a stalled one
       const providerTimer = setTimeout(
         () => providerCtl.abort(),
-        videoRequested || audioRequested || visionRequested ? 45000 : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
+        videoRequested || audioRequested || visionRequested ? 45000 : hasSpare ? FLASH_STALL_MS : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
       );
       let attempt;
       const multimodal = videoRequested || audioRequested || visionRequested;
@@ -2549,7 +2562,7 @@ async function chat(req, res, user) {
       if (attempt.ok && attempt.body) {
         /* A model that answers 200 but writes nothing (or only hidden reasoning) is a failure, not a reply: look at the
            first part of the stream before committing, and move on to the next model if there is no answer text. */
-        const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : 30000 });
+        const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : hasSpare ? FLASH_STALL_MS * 2 : 30000 });
         if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); modelFail(model, attempt.status || 0); continue; }
         bodyIter = replayStream(peek);
         r = attempt;
@@ -2617,7 +2630,7 @@ async function chat(req, res, user) {
       viora_timings: publicTimings
     }) + '\n\n');
   }
-  const verifyAnswer = shouldReviewResearchAnswer({
+  const verifyAnswer = !fastLane && shouldReviewResearchAnswer({
     hasSearchEvidence: shouldResearch && sources.length > 0,
     /* A continuation finishes a half-written answer: never rewrite it through the review pass. */
     requestedReview: b.continuation !== true && !shouldResearch && (b.intelligence?.review === true || thinkPlan.applied || levelPlan.review),

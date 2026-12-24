@@ -39,6 +39,7 @@ async function fakeNvidia() {
     if (state.rejectNoThink && parsed.chat_template_kwargs) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"unknown chat_template_kwargs"}'); }
     if (state.mode === 'fail') { res.writeHead(500, { 'Content-Type': 'application/json' }); return res.end('{"error":"boom"}'); }
     if (state.delayMs) await new Promise(r => setTimeout(r, state.delayMs));
+    if (state.checkDelayMs && !parsed.stream) await new Promise(r => setTimeout(r, state.checkDelayMs));
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Hello from the test model. ' } }] }) + '\n\n');
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'All good.' }, finish_reason: 'stop' }] }) + '\n\n');
@@ -100,5 +101,20 @@ test('a model that rejects the no-thinking setting still answers, without it', {
     assert.equal((await s.ask(user)).status, 200);
     assert.equal(bodies.length - before, 1, 'the next request goes straight to the working form');
     assert.equal(bodies.at(-1).chat_template_kwargs, undefined);
+  } finally { s.stop(); }
+});
+
+test('Flash does not wait long to hear whether a factual question needs the web', { timeout: 60000 }, async () => {
+  const s = await start({ CREDITS_DEFAULT_ALLOWANCE: '50' });
+  try {
+    const user = await s.signup('walker@example.test', 'Walker');
+    s.nv.state.checkDelayMs = 5000;
+    const began = Date.now();
+    const r = await s.ask(user, { webEnabled: true, messages: [{ role: 'user', content: 'Who wrote Fancy Bear Goes Phishing?' }] });
+    assert.equal(r.status, 200); assert.match(r.text, /All good/);
+    assert.ok(Date.now() - began < 4000, 'answered without sitting out the check');
+    assert.doesNotMatch(r.text, /viora_sources/, 'no slow web search as a fallback');
+    const check = s.nv.state.bodies.find(b => !b.stream && b.max_tokens === 140);
+    assert.deepEqual(check.chat_template_kwargs, { enable_thinking: false });
   } finally { s.stop(); }
 });
