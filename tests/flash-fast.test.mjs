@@ -85,6 +85,10 @@ test('ordinary Flash answers turn silent thinking off, other lanes do not', { ti
     assert.equal(last().chat_template_kwargs, undefined, 'Think mode keeps its reasoning');
     assert.equal((await s.ask(user, { assistant: 'math' })).status, 200);
     assert.equal(last().chat_template_kwargs, undefined, 'other assistants are untouched');
+    assert.equal((await s.ask(user, { assistant: 'search' })).status, 200);
+    assert.deepEqual(s.nv.state.bodies.filter(b => b.stream).at(-1).chat_template_kwargs, { enable_thinking: false }, 'Pro Search starts writing at once');
+    assert.equal((await s.ask(user, { assistant: 'search', responseLevel: 'max' })).status, 200);
+    assert.equal(s.nv.state.bodies.filter(b => b.stream).at(-1).chat_template_kwargs, undefined, 'Max keeps its reasoning');
   } finally { s.stop(); }
 });
 

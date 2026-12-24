@@ -1908,6 +1908,7 @@ const within = (promise, ms, label) => {
 const PERSONAL_LOOKUP_MS = 1500;
 const FLASH_CHECK_MS = 1200; // longest Flash waits to hear whether a factual question needs the web
 const FLASH_PAGE_MS = 2000;  // longest Flash waits for one web page
+const SEARCH_STALL_MS = 15000; // the same for Pro Search, whose larger model is slower to start
 const FLASH_STALL_MS = 6000; // Flash moves to its backup model if the first has not started by then
 const PICTURES_MAX_MS = 4000; // how long an answer's end waits for its pictures
 const answerCache = new Map(); // email -> { answers, at }; keeps chat from reading B2 on every message
@@ -2526,14 +2527,18 @@ async function chat(req, res, user) {
       // timeout govern generation. AbortSignal.timeout() on fetch also aborts
       // the response body, which can cut off an otherwise healthy long answer.
       const providerCtl = new AbortController();
-      const hasSpare = fastLane && model !== modelChain.at(-1); // another model is waiting, so do not sit on a stalled one
+      /* Pro Search thinks silently only when asked to (Think, Max, Ultra). On long source lists it otherwise made people
+         wait, or used up the whole answer budget before writing a word. */
+      const quickSearch = FLASH_FAST && b.assistant === 'search' && !thinkPlan.applied && !levelPlan.review && !videoRequested && !audioRequested && !visionRequested;
+      const hasSpare = (fastLane || quickSearch) && model !== modelChain.at(-1); // another model is waiting, so do not sit on a stalled one
+      const stallMs = quickSearch ? SEARCH_STALL_MS : FLASH_STALL_MS;
       const providerTimer = setTimeout(
         () => providerCtl.abort(),
-        videoRequested || audioRequested || visionRequested ? 45000 : hasSpare ? FLASH_STALL_MS : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
+        videoRequested || audioRequested || visionRequested ? 45000 : hasSpare ? stallMs : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
       );
       let attempt;
       const multimodal = videoRequested || audioRequested || visionRequested;
-      const quick = b.assistant === 'flash' && !thinkPlan.applied && !multimodal && ASSIST.flash.chain.includes(model) && !!quickKwargs(model).chat_template_kwargs;
+      const quick = ((b.assistant === 'flash' && !thinkPlan.applied && !multimodal && ASSIST.flash.chain.includes(model)) || quickSearch) && !!quickKwargs(model).chat_template_kwargs;
       const send = withQuick => fetch(`${NV}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -2562,7 +2567,7 @@ async function chat(req, res, user) {
       if (attempt.ok && attempt.body) {
         /* A model that answers 200 but writes nothing (or only hidden reasoning) is a failure, not a reply: look at the
            first part of the stream before committing, and move on to the next model if there is no answer text. */
-        const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : hasSpare ? FLASH_STALL_MS * 2 : 30000 });
+        const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : hasSpare ? stallMs * 2 : 30000 });
         if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); modelFail(model, attempt.status || 0); continue; }
         bodyIter = replayStream(peek);
         r = attempt;
@@ -2759,6 +2764,7 @@ async function chat(req, res, user) {
                 messages: [{ role: 'system', content: sys + '\n\nSELF-CORRECTION: Recheck the answer against the user’s request. Fix material errors or omissions, preserve supported details, and do not invent sources or claim independent verification.' }, ...repairMessages],
                 temperature: thinkTemperature(a.t, thinkPlan.applied),
                 max_tokens: levelTokens,
+                ...(b.assistant === 'search' && !thinkPlan.applied && !levelPlan.review ? quickKwargs(retryModel) : {}),
                 stream: true
               }),
               signal: AbortSignal.any([repairCtl.signal, requestCtl.signal])

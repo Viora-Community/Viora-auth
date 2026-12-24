@@ -1,6 +1,7 @@
 import { buildResearchQueries, extractBookTitle, rankResearchSources, researchLimits, researchMode, sourceRecencyScore, sourceType } from './research.js';
 
 const PROVIDER_TIMEOUT_MS = 4500;
+const PAID_TIMEOUT_MS = 8000; // Tavily and Brave: one slow service must not hold the whole answer
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 60;
@@ -242,8 +243,8 @@ async function fetchBraveContext(query, mode, requestSignal, fetchImpl, attempts
     operators_fallback: 'true'
   });
   const signal = requestSignal
-    ? AbortSignal.any([requestSignal, AbortSignal.timeout(30000)])
-    : AbortSignal.timeout(30000);
+    ? AbortSignal.any([requestSignal, AbortSignal.timeout(PAID_TIMEOUT_MS)])
+    : AbortSignal.timeout(PAID_TIMEOUT_MS);
   try {
     const response = await fetchImpl(`https://api.search.brave.com/res/v1/llm/context?${params}`, {
       signal,
@@ -284,8 +285,8 @@ async function fetchTavily(query, mode, requestSignal, fetchImpl, attempts, inte
   if (!apiKey) return [];
   const deep = mode === 'deep';
   const signal = requestSignal
-    ? AbortSignal.any([requestSignal, AbortSignal.timeout(30000)])
-    : AbortSignal.timeout(30000);
+    ? AbortSignal.any([requestSignal, AbortSignal.timeout(PAID_TIMEOUT_MS)])
+    : AbortSignal.timeout(PAID_TIMEOUT_MS);
   try {
     const response = await fetchImpl('https://api.tavily.com/search', {
       method: 'POST',
