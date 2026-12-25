@@ -2220,6 +2220,10 @@ async function chat(req, res, user) {
   const charged = await chargeCredits(req, res, user, { feature: b.assistant, cost: config => creditsChatCost(b, config).cost, requestId: b.creditRequestId, detail: { assistant: b.assistant, think: b.think === true, research: b.researchMode === 'deep' ? 'deep' : undefined } });
   if (!charged) return;
   marks.account = Date.now() - began;
+  /* Connected apps are looked up while everything else is prepared, instead of after it. */
+  const pluginsRead = !smallTalk && LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !b.images?.length && !b.video && !b.audio
+    ? plugins.chatPlugins(user) : null;
+  pluginsRead?.catch(() => {});
   earnRewardsOnDelivery(res, user, b);
   const dupStarted = inflightChats.get(dupKey);
   if (dupStarted && Date.now() - dupStarted.at < 4000) return json(res, 409, { error: 'This message is already being answered.' });
@@ -2513,7 +2517,7 @@ async function chat(req, res, user) {
   if (!smallTalk && LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !videoRequested && !audioRequested && !visionRequested) {
     const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
     if (typeof lastUser?.content === 'string') {
-      const available = await within(plugins.chatPlugins(user), PERSONAL_LOOKUP_MS, 'connected apps lookup').catch(e => { console.warn(e?.message || e); return []; });
+      const available = await within(pluginsRead || plugins.chatPlugins(user), PERSONAL_LOOKUP_MS, 'connected apps lookup').catch(e => { console.warn(e?.message || e); return []; });
       const wanted = selectPlugins(available, msgs, { wantsLinux: linuxEngine.configured && likelyNeedsLinux(lastUser.content) });
       if (wanted.length) return await pluginChat({ res, user, sys, msgs, modelChain: pluginChain(msgs, modelChain, ASSIST.flash.chain, { keep: thinkPlan.applied || b.assistant === 'math' }), key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: wanted });
     }

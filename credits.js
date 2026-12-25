@@ -180,6 +180,7 @@ const cleanRequestId = id => (typeof id === 'string' && /^[A-Za-z0-9:_.-]{6,120}
 export function createCreditService({ getJson, putJson, now = () => Date.now(), env = process.env, ready = () => true, log = console } = {}) {
   const queues = new Map();
   let configCache = null, configAt = 0;
+  let configRefresh = null;
 
   /** Runs fn after every earlier operation for the same account has finished. */
   function withLock(email, fn) {
@@ -192,10 +193,21 @@ export function createCreditService({ getJson, putJson, now = () => Date.now(), 
   }
 
   async function getConfig({ fresh = false } = {}) {
-    if (!fresh && configCache && now() - configAt < 15000) return configCache;
-    const base = defaultConfig(env);
+    const age = now() - configAt;
+    if (!fresh && configCache && age < 15000) return configCache;
+    /* A slightly old copy answers at once and is refreshed behind it, so a message never waits for this read. */
+    if (!fresh && configCache && age < 10 * 60e3) {
+      configRefresh ||= readConfig().catch(() => {}).finally(() => { configRefresh = null; });
+      return configCache;
+    }
+    return readConfig();
+  }
+
+  async function readConfig() {
+    const base = defaultConfig(env), startedAt = configAt;
     let stored = null;
     try { stored = await getJson(CREDIT_CONFIG_KEY); } catch (error) { if (configCache) return configCache; throw error; }
+    if (configAt !== startedAt) return configCache; // an admin saved while this read was running
     configCache = cleanConfig(stored, base); configAt = now();
     return configCache;
   }
