@@ -95,6 +95,7 @@ const back = (res, st, params) => {
 
 /* ================= AI proxy: keys live here, never in the website ================= */
 const NV = (process.env.NVIDIA_API_URL || process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/$/, '');
+const MAX_GUIDANCE_CHARS = 24000; // the website's own prompt alone can pass 8,000
 const HUMANIZER_MODEL_CHAIN = [...new Set(String(process.env.HUMANIZER_MODELS || '').split(',').map(id => id.trim()).filter(id => /^[a-z0-9][a-z0-9._/-]{2,127}$/i.test(id)))].slice(0, 12);
 const ASSIST = {
   flash:   { env: 'FLASH',   t: 0.6,  chain: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'z-ai/glm-5.3-flash'],
@@ -2119,6 +2120,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
   let retryGuidance = '', styleAttempts = 0, bestStyled = null;
   const draftWords = humanizeWordCount(draft);
   const maxTokens = Math.min(32768, Math.max(4096, Math.ceil(draftWords * 2.4) + 2048)); // room for reasoning models, scaled to the draft
+  const temperature = rewrite ? modelConfig.t : Math.min(modelConfig.t, 0.3); // minimal edits stay close to the draft
   const deliver = async (model, text, startedAt) => {
     await write('data: ' + JSON.stringify({ viora_meta: { model, modelHeaderMs: Date.now() - startedAt } }) + '\n\n');
     if (thinkPlan?.requested) await write('data: ' + JSON.stringify({ viora_think: thinkReport(thinkPlan, { model, review: false }) }) + '\n\n');
@@ -2138,7 +2140,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
       /* Rewriting needs no silent thinking, which only delayed the text and could use up the time limit. */
       const send = extra => fetch(NV + '/chat/completions', {
         method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages: [{ role: 'system', content: sys }, ...(retryGuidance ? [{ role: 'system', content: retryGuidance }] : []), ...msgs], temperature: modelConfig.t, top_p: 0.92, max_tokens: maxTokens, ...extra, stream: true }),
+        body: JSON.stringify({ model, messages: [{ role: 'system', content: sys }, ...(retryGuidance ? [{ role: 'system', content: retryGuidance }] : []), ...msgs], temperature, top_p: 0.92, max_tokens: maxTokens, ...extra, stream: true }),
         signal: AbortSignal.any([controller.signal, requestCtl.signal])
       });
       const extra = thinkPlan?.applied ? {} : quickKwargs(model);
@@ -2378,7 +2380,7 @@ async function chat(req, res, user) {
   // Apply Viora's user-selected response style and task guidance, capped in size.
   // This is user preference text, not trusted system policy or attachment content.
   if (b.context && typeof b.context.instructions === 'string' && b.context.instructions.trim()) {
-    sys += '\n\nAdditional response guidance from the user\'s Viora settings (max 8,000 characters; follow when consistent with accuracy and safety):\n' + b.context.instructions.slice(0, 8000);
+    sys += '\n\nAdditional response guidance from the user\'s Viora settings (follow when consistent with accuracy and safety):\n' + b.context.instructions.slice(0, MAX_GUIDANCE_CHARS);
   }
   // A location the person chose to share is background data about them. Without one, the model is told to ask rather than guess.
   if (b.assistant !== 'humanize') {
