@@ -286,7 +286,7 @@ export function createCommunityService(deps) {
   }
   function emptyUser(id) {
     return { id, friends: [], incoming: [], outgoing: [], blocked: [], conversations: [], reads: {}, dmReads: {},
-      settings: { notifications: { messages: true, mentions: true, friends: true, invites: true, ai: true, reminders: true }, presence: 'online' },
+      settings: { notifications: { messages: true, mentions: true, friends: true, invites: true, ai: true, reminders: true, previews: true }, presence: 'online' },
       createdAt: iso(now()) };
   }
   async function getUser(id) {
@@ -405,9 +405,20 @@ export function createCommunityService(deps) {
       if (!set.size) hub.delete(id);
     }
   }
+  /* A short line of what was sent, for the notification body. */
+  function previewOf(message) {
+    const text = clean(String(message?.content || '').replace(/\s+/g, ' '), 160);
+    if (text) return text;
+    const file = message?.attachments?.[0];
+    if (!file) return 'Sent a message';
+    const type = String(file.type || file.mime || file.kind || '');
+    return /image/.test(type) ? 'Sent a photo' : /audio/.test(type) ? 'Sent a voice message' : /video/.test(type) ? 'Sent a video' : 'Sent a file';
+  }
+  /* What a message notification shows: who (and where), then the words. */
+  const shown = (author, message, channelName = '') => ({ title: clean(author, 60) + (channelName ? ' in #' + clean(channelName, 40) : ''), body: previewOf(message) });
   /* Sends a notification to the person's phones, tablets and computers. Never delays or fails the action itself.
-     The text names who and where, never what was written, so it is safe on a lock screen. */
-  function pushTo(me, type, message, link = null) {
+     With `preview` it shows the sender and the message, unless the person turned message previews off. */
+  function pushTo(me, type, message, link = null, preview = null) {
     if (!deps.push) return;
     (async () => {
       const email = me.email || (await resolveUser(me.id))?.email;
@@ -421,11 +432,12 @@ export function createCommunityService(deps) {
       // Browsers name a direct chat after the other person.
       else if (link?.type === 'dm' && link.from) url += '#' + new URLSearchParams({ dm: 'u-' + link.from });
       const chat = link?.channelId || link?.dmId || type;
-      await deps.push.send(email, { kind: 'community', title: 'Viora Community', body: clean(message, 180), tag: 'viora-community-' + chat, url });
+      const full = preview && doc.settings.notifications.previews !== false;
+      await deps.push.send(email, { kind: 'community', title: full ? preview.title : 'Viora Community', body: full ? preview.body : clean(message, 180), tag: 'viora-community-' + chat, url });
     })().catch(error => console.warn('[community] push failed:', error?.message || error));
   }
-  async function notify(me, type, message, link = null) {
-    pushTo(me, type, message, link);
+  async function notify(me, type, message, link = null, preview = null) {
+    pushTo(me, type, message, link, preview);
     const doc = await getUser(me.id);
     const pref = NOTIFY_PREF[type] || 'messages';
     if (doc.settings.notifications[pref] === false) return null;
@@ -793,7 +805,7 @@ export function createCommunityService(deps) {
     const mentioned = new Set(mentionIds(content, c));
     for (const id of recipients.slice(0, 10)) {
       if (id === me.id || hub.has(id) || mentioned.has(id)) continue;
-      notify(c.members[id], 'message', me.name + ' sent a message in #' + channel.name, { type: 'channel', communityId: c.id, channelId, messageId: message.id }).catch(() => {});
+      notify(c.members[id], 'message', me.name + ' sent a message in #' + channel.name, { type: 'channel', communityId: c.id, channelId, messageId: message.id }, shown(me.name, message, channel.name)).catch(() => {});
     }
     const aiTrigger = /^\s*\/ai\b/i.test(content) || /@viora\b/i.test(content);
     if (aiTrigger) track(runAI(me, 'channel', channelId, content, c, channel, null, message.threadId || message.id));
@@ -804,7 +816,7 @@ export function createCommunityService(deps) {
     if (!ids.length) return;
     for (const id of ids) {
       const member = c.members[id];
-      await notify(member, 'mention', me.name + ' mentioned you in #' + channel.name, { type: 'channel', communityId: c.id, channelId: channel.id, messageId: message.id });
+      await notify(member, 'mention', me.name + ' mentioned you in #' + channel.name, { type: 'channel', communityId: c.id, channelId: channel.id, messageId: message.id }, shown(message.author?.name || me.name, message, channel.name));
       emit([id], 'unread', { channelId: channel.id, count: 1 });
     }
   }
@@ -883,8 +895,9 @@ export function createCommunityService(deps) {
     for (const member of conv.members) emit([member.id], 'message', { message: messageView(message, member.id), conversationId });
     for (const member of conv.members) {
       if (member.id === me.id) continue;
-      if (hub.has(member.id)) emit([member.id], 'unread', { scopeType: 'dm', scopeId: conversationId, delta: 1 });
-      else await notify(member, 'message', me.name + ' sent you a message', { type: 'dm', dmId: conversationId, messageId: message.id });
+      const link = { type: 'dm', dmId: conversationId, messageId: message.id, from: me.id };
+      if (hub.has(member.id)) { emit([member.id], 'unread', { scopeType: 'dm', scopeId: conversationId, delta: 1 }); pushTo(member, 'message', me.name + ' sent you a message', link, shown(me.name, message)); }
+      else await notify(member, 'message', me.name + ' sent you a message', link, shown(me.name, message));
     }
     if (/^\s*\/ai\b/i.test(content) || /@viora\b/i.test(content)) track(runAI(me, 'dm', conversationId, content, null, null, conv, message.threadId || message.id));
     return withMessageStatus('dm', conversationId, message, me.id);
@@ -1679,13 +1692,14 @@ export function createCommunityService(deps) {
           const text = me.name + ' sent a message in #' + channel.name;
           const link = { type: 'channel', communityId: community.id, channelId: scopeId, messageId: saved.message.id };
           const noted = new Set(otherIds.slice(0, 10).filter(id => !hub.has(id) && !mentioned.has(id)));
-          for (const id of noted) notify(community.members[id], 'message', text, link).catch(() => {});
+          const preview = shown(me.name, saved.message, channel.name);
+          for (const id of noted) notify(community.members[id], 'message', text, link, preview).catch(() => {});
           // Everyone else who is not already covered: an open tab or a locked phone still needs the push.
-          for (const id of otherIds.slice(0, 100)) if (!noted.has(id) && !mentioned.has(id)) pushTo({ id }, 'message', text, link);
+          for (const id of otherIds.slice(0, 100)) if (!noted.has(id) && !mentioned.has(id)) pushTo({ id }, 'message', text, link, preview);
         } else {
           for (const id of otherIds) {
             if (hub.has(id)) emit([id], 'unread', { scopeType, scopeId, delta: 1 });
-            pushTo({ id }, 'message', me.name + ' sent you a message', { type: 'dm', dmId: scopeId, from: me.id });
+            pushTo({ id }, 'message', me.name + ' sent you a message', { type: 'dm', dmId: scopeId, from: me.id }, shown(me.name, saved.message));
           }
         }
         /* The server owns Viora replies. A relayed @Viora or /ai message triggers one; clients never publish AI text. */

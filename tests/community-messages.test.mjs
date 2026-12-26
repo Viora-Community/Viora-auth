@@ -381,7 +381,7 @@ test('offline notifications and pinned posts never put message text in B2', asyn
   assert.equal(storedCommunity.channels.find(ch => ch.id === channel.id).pinned.content, undefined);
 });
 
-test('subscribed people get a phone notification without the message text, unless they switched it off', async () => {
+test('message notifications show who and what, can hide the text, and can be switched off', async () => {
   const pushed = [];
   const s = setup({ deps: { push: { has: async email => email === B, send: async (email, payload) => { pushed.push({ email, ...payload }); } } } });
   const settle = () => new Promise(resolve => setTimeout(resolve, 20));
@@ -392,8 +392,14 @@ test('subscribed people get a phone notification without the message text, unles
   await relayDM(s, A, B, 'p1', 'secret words'); await settle();
   assert.equal(pushed.length, 1);
   assert.equal(pushed[0].email, B);
-  assert.equal(pushed[0].body, 'Ann sent you a message');
+  assert.equal(pushed[0].title, 'Ann');
+  assert.equal(pushed[0].body, 'secret words');
   assert.equal(pushed[0].url, 'community.html#dm=u-' + uid(A));
+
+  pushed.length = 0;
+  await s.call(B, 'PATCH', '/settings', { notifications: { previews: false } });
+  await relayDM(s, A, B, 'p1b', 'secret words'); await settle();
+  assert.equal(pushed[0].body, 'Ann sent you a message');
   assert.doesNotMatch(JSON.stringify(pushed[0]), /secret/);
 
   pushed.length = 0;
