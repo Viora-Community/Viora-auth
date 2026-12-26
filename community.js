@@ -118,7 +118,7 @@ function nextWeekend(now) {
   return [sat, satPM, sun].map(date => date.toLocaleString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' UTC');
 }
 
-import { createCallRooms, iceServersFrom } from './calls.js';
+import { createCallRooms, iceServersFrom, RING_EVERY } from './calls.js';
 
 export function createCommunityService(deps) {
   const {
@@ -1770,23 +1770,26 @@ export function createCommunityService(deps) {
 
   /* ---------- calls ---------- */
   const calls = createCallRooms({ emit, now, iceServers: iceServersFrom(deps.env || process.env),
-    onRing: ring => callPush(ring), onMissed: ring => callPush(ring, true) });
+    onRing: (ring, again) => callPush(ring, false, again), onMissed: ring => callPush(ring, true) });
   /* Makes the other person's phone or computer alert them, even with Viora closed. */
-  function callPush({ from, to, video }, missed = false) {
+  function callPush({ from, to, video }, missed = false, { repeat = false, ringing } = {}) {
     if (!deps.push) return;
     (async () => {
       const email = (await resolveUser(to))?.email;
       if (!email || !(await deps.push.has(email))) return;
       const { settings } = await getUser(to);
       if (settings.notifications[NOTIFY_PREF.message] === false || settings.muted?.includes('u-' + from.id)) return;
-      if (!rate(to + '|' + from.id, missed ? 'missed-call' : 'ring', 6, 60e3)) return;
+      /* The limit counts calls, not the repeats within one call. */
+      if (!repeat && !rate(to + '|' + from.id, missed ? 'missed-call' : 'ring', 6, 60e3)) return;
+      /* Answered or hung up while the account was being read: a late "is calling" must not cover "Missed call". */
+      if (repeat && !ringing?.()) return;
       const chat = 'community.html#' + new URLSearchParams({ dm: 'u-' + from.id });
       const name = clean(from.name, 60) || 'Someone';
       // Both use one tag, so "Missed call" takes the place of the ringing notification.
       const tag = 'viora-call-' + from.id;
       await deps.push.send(email, missed
         ? { kind: 'community', title: 'Missed call', body: name + ' tried to call you.', tag, url: chat }
-        : { kind: 'call', title: name + ' is calling', body: `Incoming ${video ? 'video' : 'voice'} call. Tap to answer.`, tag, url: chat + '&call=1', ttl: NO_ANSWER_SECONDS });
+        : { kind: 'call', title: name + ' is calling', body: `Incoming ${video ? 'video' : 'voice'} call. Tap to answer.`, tag, url: chat + '&call=1', ttl: repeat ? RING_EVERY / 1000 : NO_ANSWER_SECONDS });
     })().catch(error => console.warn('[community] call notification failed', error?.message || error));
   }
   /* Channel calls are open to whoever can see the channel; direct calls only to friends who have not blocked each other. */

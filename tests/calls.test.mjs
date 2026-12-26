@@ -97,3 +97,26 @@ test('a call sends a notification to the other person’s devices', async () => 
   await settle();
   assert.deepEqual([sent[1].email, sent[1].title, sent[1].tag], [B, 'Missed call', sent[0].tag]);
 });
+
+test('an unanswered call alerts again every 10 seconds, and stops when answered, declined or ended', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const person = id => ({ id, name: id });
+  const scope = (a, b) => ({ key: 'dm:' + a + b, type: 'dm', audience: [a, b], request: {} });
+  const setup = () => { const rang = []; return { rang, rooms: createCallRooms({ emit: () => {}, onRing: (r, info) => rang.push(info.repeat) }) }; };
+  const step = n => { for (let i = 0; i < n; i++) t.mock.timers.tick(10e3); };
+
+  const ignored = setup(); ignored.rooms.join(person('a'), scope('a', 'b'), {}); step(10);
+  assert.deepEqual(ignored.rang, [false, true, true, true, true]);
+
+  const answered = setup(); answered.rooms.join(person('a'), scope('a', 'b'), {}); step(1);
+  answered.rooms.join(person('b'), scope('a', 'b'), {}); step(5);
+  assert.equal(answered.rang.length, 2);
+
+  const declined = setup(); const d = declined.rooms.join(person('a'), scope('a', 'b'), {});
+  declined.rooms.decline(person('b'), { room: d.room }); step(5);
+  assert.equal(declined.rang.length, 1);
+
+  const ended = setup(); const e = ended.rooms.join(person('a'), scope('a', 'b'), {});
+  ended.rooms.leave(person('a'), { room: e.room, peerId: e.peerId }); step(5);
+  assert.equal(ended.rang.length, 1);
+});

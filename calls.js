@@ -5,6 +5,8 @@ import crypto from 'node:crypto';
 export const CALL_LIMIT = 6;      // every browser sends its media to every other one, so calls stay small
 const STALE_AFTER = 45e3;         // a browser checks in every 15 seconds
 const SIGNAL_MAX = 40e3;
+export const RING_EVERY = 10e3;   // an unanswered direct call alerts again this often...
+export const RING_REPEATS = 4;    // ...at 10, 20, 30 and 40 seconds; the caller gives up at 45
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const flags = media => ({ audio: !!media?.audio, video: !!media?.video, screen: !!media?.screen });
@@ -24,6 +26,17 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
     users: room.scope.type === 'dm' ? room.scope.audience : [],
     peers: [...room.peers.values()].map(p => ({ peerId: p.peerId, user: p.user, media: p.media }))
   });
+  /* Keeps alerting the person being called until they join or decline, or the caller gives up. */
+  function keepRinging(room) {
+    let sent = 0;
+    const ringing = () => rooms.get(room.scope.key) === room && !!room.ring && !room.answered;
+    room.timer = setInterval(() => {
+      if (!ringing() || sent >= RING_REPEATS) return clearInterval(room.timer);
+      sent++;
+      onRing(room.ring, { repeat: true, ringing });
+    }, RING_EVERY);
+    room.timer.unref?.();
+  }
   const announce = room => emit(room.scope.audience, 'call', view(room));
   const byId = id => [...rooms.values()].find(room => room.id === id);
 
@@ -32,6 +45,7 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
     announce(room);
     if (room.peers.size) return;
     rooms.delete(room.scope.key);
+    clearInterval(room.timer);
     // A direct call that ended before anyone picked up or turned it down.
     if (room.ring && !room.answered) onMissed(room.ring);
   }
@@ -57,7 +71,7 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
       if (room.peers.size >= CALL_LIMIT) throw fail(409, `This call is full (${CALL_LIMIT} people).`);
       const peerId = newId();
       const others = [...room.peers.values()].map(p => ({ peerId: p.peerId, user: p.user, media: p.media }));
-      if (others.length) room.answered = true;
+      if (others.length) { room.answered = true; clearInterval(room.timer); }
       room.peers.set(peerId, { peerId, user: { id: me.id, name: me.name, avatar: me.avatar || '' }, media: flags(body?.media), seen: now(), request: scope.request });
       announce(room);
       if (started && scope.type === 'dm') {
@@ -65,7 +79,8 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
         const others = scope.audience.filter(id => id !== me.id);
         room.ring = { from, to: others[0], video };
         emit(others, 'call-ring', { ...view(room), from, video });
-        onRing(room.ring); // reaches devices where Viora is closed
+        onRing(room.ring, { repeat: false, ringing: () => rooms.get(scope.key) === room && !room.answered }); // reaches devices where Viora is closed
+        keepRinging(room);
       }
       return { room: room.id, peerId, peers: others, iceServers };
     },
@@ -105,6 +120,7 @@ export function createCallRooms({ emit, now = () => Date.now(), newId = () => cr
       const room = byId(String(body?.room || ''));
       if (room && room.scope.type === 'dm' && room.scope.audience.includes(me.id)) {
         room.answered = true;
+        clearInterval(room.timer);
         emit(room.scope.audience.filter(id => id !== me.id), 'call-declined', { room: room.id });
       }
       return { ok: true };
