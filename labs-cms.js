@@ -5,9 +5,10 @@ const ARTICLES_KEY = 'labs/articles.json';
 const ASSISTANTS = new Set(['human', 'search', 'math']);
 const FIXED = { humanizer: 'human', 'pro-search': 'search', code: 'math', math: 'math' };
 /* Tools that open their own page instead of a chat assistant. The page cannot be remapped from Labs Management. */
-const FIXED_HREF = { motion: '/labs/motion' };
+const FIXED_HREF = { motion: '/labs/motion', captions: '/labs/captions' };
 const HREF_PATTERN = /^\/labs\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MOTION_TOOL = { id:'motion',name:'Viora Motion',short:'Describe a picture and Viora Motion generates it as an AI image.',description:'Viora Motion turns a text description into an image with NVIDIA’s FLUX.1 Schnell model. Describe the picture, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Image',icon:'✦',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
+const CAPTIONS_TOOL = { id:'captions',name:'Video Captions',short:'Turn the speech in a video into captions you can edit and download.',description:'Video Captions listens to your video with NVIDIA speech recognition and writes timed captions. Fix any words, preview them on the video, then download an SRT or VTT file.',category:'Video',icon:'CC',imageId:'',featured:true,active:true,order:6,assistant:'',href:'/labs/captions',documentationUrl:'' };
 const IMAGE_TYPES = {
   'image/png': { ext: 'png', valid: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) },
   'image/jpeg': { ext: 'jpg', valid: b => b.length >= 3 && b[0] === 255 && b[1] === 216 && b[2] === 255 },
@@ -22,7 +23,8 @@ export const defaultLabsTools = () => [
   { id:'pro-search',name:'Pro Search',short:'Research complex questions across live web sources, with citations you can check.',description:'Pro Search investigates a question across the live web and answers with citations, so you can see where every claim came from.',category:'Research',icon:'⌕',imageId:'',featured:true,active:true,order:2,assistant:'search',documentationUrl:'' },
   { id:'code',name:'Code',short:'Write, debug, explain and improve code in many programming languages.',description:'Code is your programming partner: describe what you need, paste what is broken, and get working, explained solutions.',category:'Development',icon:'</>',imageId:'',featured:false,active:true,order:3,assistant:'math',documentationUrl:'' },
   { id:'math',name:'Math',short:'Solve problems step by step and understand the reasoning behind every answer.',description:'Math works through problems with you, showing each step so you understand the method, not just the answer.',category:'Education',icon:'∑',imageId:'',featured:false,active:true,order:4,assistant:'math',documentationUrl:'' },
-  { ...MOTION_TOOL }
+  { ...MOTION_TOOL },
+  { ...CAPTIONS_TOOL }
 ];
 
 function cleanTool(raw, index) {
@@ -95,11 +97,12 @@ const isLive = a => a.status === 'published' && (!a.publishedAt || Date.parse(a.
 async function readTools(deps) {
   const stored = await deps.getJson(TOOLS_KEY);
   if (!Array.isArray(stored?.tools)) return defaultLabsTools();
-  /* Viora Motion is added once to lists saved before it existed. After the next save the list carries motionSeeded, so deleting it from Labs Management sticks. */
-  if (stored.motionSeeded !== true && !stored.tools.some(t => t.id === MOTION_TOOL.id)) {
-    return [...stored.tools, { ...MOTION_TOOL, order: Math.max(0, ...stored.tools.map(t => Number(t.order) || 0)) + 1 }];
+  /* A built-in page tool is added once to lists saved before it existed. After the next save the list carries its seeded flag, so deleting it from Labs Management sticks. */
+  const tools = [...stored.tools];
+  for (const [tool, flag] of [[MOTION_TOOL, 'motionSeeded'], [CAPTIONS_TOOL, 'captionsSeeded']]) {
+    if (stored[flag] !== true && !tools.some(t => t.id === tool.id)) tools.push({ ...tool, order: Math.max(0, ...tools.map(t => Number(t.order) || 0)) + 1 });
   }
-  return stored.tools;
+  return tools;
 }
 async function readArticles(deps) {
   const stored = await deps.getJson(ARTICLES_KEY);
@@ -152,7 +155,7 @@ export async function handleLabsAdmin(req, res, u, actor, deps) {
     try {
       const tools = body.tools.map(cleanTool);
       if (new Set(tools.map(t => t.id)).size !== tools.length) return deps.json(res, 400, { error: 'Every Labs tool must have a unique URL slug.' });
-      await deps.putJson(TOOLS_KEY, { tools, motionSeeded: true, updatedAt: new Date().toISOString(), updatedBy: actor });
+      await deps.putJson(TOOLS_KEY, { tools, motionSeeded: true, captionsSeeded: true, updatedAt: new Date().toISOString(), updatedBy: actor });
       await deps.audit(actor, 'labs_tools_published', 'labs/tools', 'success', { count: tools.length });
       return deps.json(res, 200, { ok: true, tools });
     } catch (error) { return deps.json(res, 400, { error: error.message || 'Labs tools could not be saved.' }); }

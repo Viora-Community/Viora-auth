@@ -14,6 +14,7 @@ import { createShareService, ShareError, shareKey, shareIndexKey } from './share
 import { createSseCompletionTracker, peekForContent, replayStream } from './stream-completion.js';
 import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, keepsWording, tidyRewrite, validateHumanizeOutput } from './humanize-control.js';
 import { createVoiceService } from './transcribe.js';
+import { createCaptionService } from './captions.js';
 import { createSpeechService, SpeechError } from './speech.js';
 import { systemFor, heuristicIntent, modelIntent, modelResearchDecision, taskGuide, qualityNotes, EDIT_TASKS } from './intelligence.js';
 import { planThink, THINK_GUIDE, THINK_LIMITS, thinkTemperature, thinkReport, createReasoningStripper, stripReasoningFromEvent } from './think.js';
@@ -134,6 +135,7 @@ const voiceLimitText = '20 recordings per minute per account (in-memory)';
 const voiceHits = new Map();
 const voiceLimited = (k) => { const n = Date.now(), a = (voiceHits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); voiceHits.set(k, a); return a.length > 20; };
 const voice = createVoiceService();
+const captions = createCaptionService({ voice });
 /* Pictures in answers (images.js): searched on the server with the Brave key (BRAVE_SEARCH_API_KEY) or Wikimedia Commons, cached briefly in memory only. */
 const imageService = createImageService({ log: (...args) => console.warn(...args) });
 /* What is said in a linked YouTube video (transcripts.js). Off until SUPADATA_API_KEY is set. */
@@ -3168,6 +3170,12 @@ http.createServer(async (req, res) => {
       const voiceCharge = await chargeCredits(req, res, user, { feature: 'voiceInput', cost: config => config.costs.voiceInput, requestId: u.searchParams.get('requestId') || '' });
       if (!voiceCharge) return;
       return await voice.handle(req, res, u, { json, user });
+    }
+    if (u.pathname === '/api/captions') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      if (req.method !== 'POST') return json(res, 405, { error: 'Use POST with the audio piece.' });
+      return await captions.handle(req, res, u, { json, user, charge: requestId => chargeCredits(req, res, user, { feature: 'voiceInput', cost: config => config.costs.voiceInput, requestId }) });
     }
     if (u.pathname === '/api/speak') {
       const user = await userOf(req);

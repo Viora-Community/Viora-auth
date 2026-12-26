@@ -31,7 +31,7 @@ test('public Labs API returns only active tools and published articles', async (
   await handleLabsPublic({ method:'GET' }, res, { pathname:'/api/labs/content' }, deps);
   assert.equal(res.code, 200);
   assert.equal(res.body.tools.some(t => t.id === 'hidden'), false);
-  assert.equal(res.body.tools.length, 5, 'the four assistants plus Viora Motion');
+  assert.equal(res.body.tools.length, 6, 'the four assistants plus Viora Motion and Video Captions');
   assert.deepEqual(res.body.articles.map(a => a.id), ['live']);
 });
 
