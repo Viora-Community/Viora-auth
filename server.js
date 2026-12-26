@@ -2110,6 +2110,10 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
     return !res.destroyed && !clientGone;
   };
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', ...cors() });
+  /* The rewrite is checked before it is sent, so long drafts are quiet for a while. A comment line every 15 s stops the app
+     (which gives up after 90 s of silence) or the host from dropping the connection meanwhile. */
+  const ping = setInterval(() => { if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n'); }, 15000);
+  res.once('close', () => clearInterval(ping));
   const request = [...msgs].reverse().find(message => message.role === 'user')?.content;
   const draft = extractHumanizeDraft(request), rewrite = !keepsWording(request);
   let retryGuidance = '', styleAttempts = 0, bestStyled = null;
@@ -2882,12 +2886,14 @@ async function flashComplete(messages, { vision = false, maxTokens = 400, temper
     const live = chain.filter(modelUp);
     for (const model of live.length ? live : chain.slice(0, 1)) {
       try {
-        const r = await fetch(`${NV}/chat/completions`, {
+        const send = extra => fetch(`${NV}/chat/completions`, {
           method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: maxTokens, stream: false, ...(withVision ? { chat_template_kwargs: { enable_thinking: false } } : quickKwargs(model)) }),
+          body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: maxTokens, stream: false, ...extra }),
           signal: AbortSignal.timeout(withVision ? 40000 : 20000)
         });
-        if (r.status === 400 && !withVision && quickKwargs(model).chat_template_kwargs) { noThinkRejected.add(model); console.warn('[flash]', model, 'rejected the no-thinking setting'); continue; }
+        const extra = withVision ? { chat_template_kwargs: { enable_thinking: false } } : quickKwargs(model);
+        let r = await send(extra);
+        if (r.status === 400 && !withVision && extra.chat_template_kwargs) { noThinkRejected.add(model); console.warn('[flash]', model, 'rejected the no-thinking setting'); r = await send({}); }
         if (!r.ok) { console.warn('[flash]', model, 'answered', r.status); modelFail(model, r.status); continue; }
         const text = (await r.json())?.choices?.[0]?.message?.content;
         if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
