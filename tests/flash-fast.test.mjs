@@ -93,6 +93,18 @@ test('ordinary Flash answers turn silent thinking off, other lanes do not', { ti
   } finally { s.stop(); }
 });
 
+test('when the first Math & Code model gives nothing, the backup answers without silent thinking', { timeout: 60000 }, async () => {
+  const s = await start();
+  try {
+    s.nv.state.slowModel = 'nvidia/nemotron-3-ultra-550b-a55b';
+    const user = await s.signup('math-backup@example.test');
+    assert.equal((await s.ask(user, { assistant: 'math' })).status, 200);
+    const last = s.nv.state.bodies.filter(b => b.stream).at(-1);
+    assert.equal(last.model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
+    assert.deepEqual(last.chat_template_kwargs, { enable_thinking: false });
+  } finally { await s.stop(); }
+});
+
 test('a model that rejects the no-thinking setting still answers, without it', { timeout: 60000 }, async () => {
   const s = await start({ CREDITS_DEFAULT_ALLOWANCE: '50' });
   try {

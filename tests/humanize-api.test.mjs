@@ -66,6 +66,7 @@ test('a complete 12-word stream is discarded and the next model supplies the ful
   assert.equal(result.status, 200);
   assert.ok(events.some(event => event.viora_retry), 'fallback is reported');
   assert.deepEqual(ctx.calls, [FIRST_MODEL, 'nvidia/nemotron-3.5-lightning-30b-a3b']);
+  assert.deepEqual(ctx.requests[0].chat_template_kwargs, { enable_thinking: false }, 'rewrites start writing at once');
   assert.equal(output.split(/\s+/).filter(Boolean).length, 700);
   assert.doesNotMatch(result.text, /This answer is only twelve words/);
   assert.match(result.text, /data: \[DONE\]/);

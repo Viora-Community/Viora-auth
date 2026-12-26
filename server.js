@@ -2131,11 +2131,15 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
     const timer = setTimeout(() => controller.abort(), 60000);
     let response = null, failure = null, responseText = '', malformed = false, finishReason = '', providerError = '', status = null, nextRetryGuidance = '';
     try {
-      response = await fetch(NV + '/chat/completions', {
+      /* Rewriting needs no silent thinking, which only delayed the text and could use up the time limit. */
+      const send = extra => fetch(NV + '/chat/completions', {
         method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages: [{ role: 'system', content: sys }, ...(retryGuidance ? [{ role: 'system', content: retryGuidance }] : []), ...msgs], temperature: modelConfig.t, top_p: 0.92, max_tokens: maxTokens, stream: true }),
+        body: JSON.stringify({ model, messages: [{ role: 'system', content: sys }, ...(retryGuidance ? [{ role: 'system', content: retryGuidance }] : []), ...msgs], temperature: modelConfig.t, top_p: 0.92, max_tokens: maxTokens, ...extra, stream: true }),
         signal: AbortSignal.any([controller.signal, requestCtl.signal])
       });
+      const extra = thinkPlan?.applied ? {} : quickKwargs(model);
+      response = await send(extra);
+      if (response.status === 400 && extra.chat_template_kwargs) { noThinkRejected.add(model); await response.body?.cancel().catch(() => {}); response = await send({}); }
       status = response.status;
       if (!response.ok) failure = new Error('Provider returned HTTP ' + response.status + '.');
       else if (!response.body || (response.headers.get('content-type') || '').toLowerCase().includes('application/json')) failure = new Error('Provider returned an invalid stream response.');
@@ -2555,7 +2559,9 @@ async function chat(req, res, user) {
       );
       let attempt;
       const multimodal = videoRequested || audioRequested || visionRequested;
-      const quick = ((b.assistant === 'flash' && !thinkPlan.applied && !multimodal && ASSIST.flash.chain.includes(model)) || quickSearch) && !!quickKwargs(model).chat_template_kwargs;
+      const quick = ((b.assistant === 'flash' && !thinkPlan.applied && !multimodal && ASSIST.flash.chain.includes(model)) || quickSearch
+        /* Math & Code thinks first; if that model gives nothing, the backup answers straight away instead of running out of time too. */
+        || (b.assistant === 'math' && !thinkPlan.applied && !multimodal && modelChain.length > 1 && model === modelChain.at(-1))) && !!quickKwargs(model).chat_template_kwargs;
       const send = withQuick => fetch(`${NV}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
