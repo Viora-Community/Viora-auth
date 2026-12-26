@@ -15,6 +15,8 @@ export const FEEDBACK_PREFIX = 'feedback/';
 export const KINDS = ['info', 'success', 'warning', 'critical'];
 export const FEEDBACK_KINDS = ['bug', 'idea', 'question', 'praise'];
 export const FEEDBACK_STATUSES = ['new', 'in_progress', 'resolved', 'archived'];
+export const SEASONS = ['off', 'auto', 'spring', 'summer', 'autumn', 'winter', 'halloween', 'holidays'];
+const cleanSeason = s => ({ name: SEASONS.includes(s && s.name) ? s.name : 'off', effects: !(s && s.effects === false), accent: !(s && s.accent === false) });
 const MAX_ANNOUNCEMENTS = 20, MAX_FEEDBACK_LIST = 200;
 
 const clip = (v, n) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, n);
@@ -23,7 +25,7 @@ const httpUrl = v => { try { const u = new URL(String(v || '')); return u.protoc
 const isoOrEmpty = v => { if (!v) return ''; const t = Date.parse(String(v)); return Number.isFinite(t) ? new Date(t).toISOString() : ''; };
 const newId = () => crypto.randomBytes(6).toString('hex');
 
-export const emptyConfig = () => ({ announcements: [], maintenance: { on: false, message: '' }, updatedAt: null });
+export const emptyConfig = () => ({ announcements: [], maintenance: { on: false, message: '' }, season: cleanSeason(), updatedAt: null });
 
 /** Turn whatever the admin page sent into a safe, bounded config. Unknown fields are dropped. */
 export function cleanConfig(input) {
@@ -45,7 +47,7 @@ export function cleanConfig(input) {
   }
   const m = src.maintenance && typeof src.maintenance === 'object' ? src.maintenance : {};
   const message = oneLine(m.message, 300);
-  return { announcements, maintenance: { on: m.on === true && !!message, message }, updatedAt: null };
+  return { announcements, maintenance: { on: m.on === true && !!message, message }, season: cleanSeason(src.season), updatedAt: null };
 }
 
 export function isLive(a, now = Date.now()) {
@@ -59,6 +61,7 @@ export function isLive(a, now = Date.now()) {
 export function publicNotices(config, now = Date.now()) {
   const c = config || emptyConfig();
   return {
+    season: cleanSeason(c.season),
     maintenance: { on: !!(c.maintenance && c.maintenance.on && c.maintenance.message), message: c.maintenance && c.maintenance.message || '' },
     announcements: (c.announcements || []).filter(a => isLive(a, now)).map(({ id, message, title, kind, linkUrl, linkLabel, dismissible }) => ({ id, message, title, kind, linkUrl, linkLabel, dismissible }))
   };
@@ -132,11 +135,13 @@ export function createSiteControl({ b2Ready, getJson, putJson, listKeys, deleteO
     }
     if (req.method === 'POST' && path === '/api/admin/site') {
       let body; try { body = await readBody(req, 60000); } catch { json(res, 400, { error: 'Invalid request.' }); return true; }
-      const config = { ...cleanConfig(body), updatedAt: new Date(now()).toISOString() };
       try {
+        // An admin page that does not know about seasons must not switch the season off when it saves.
+        const season = body.season === undefined ? (await loadConfig({ fresh: true })).season : body.season;
+        const config = { ...cleanConfig({ ...body, season }), updatedAt: new Date(now()).toISOString() };
         await putJson(CONFIG_KEY, { ...config, updatedBy: actor });
         cache = { config, until: now() + 30e3 };
-        await audit(actor, 'site_settings_saved', 'announcements and maintenance', 'success', { announcements: config.announcements.length, maintenance: config.maintenance.on });
+        await audit(actor, 'site_settings_saved', 'announcements, maintenance and season', 'success', { announcements: config.announcements.length, maintenance: config.maintenance.on, season: config.season.name });
         json(res, 200, { config });
       } catch { json(res, 503, { error: 'Site settings could not be saved. Nothing was changed.' }); }
       return true;

@@ -85,7 +85,7 @@ async function setup(t, { ready = true } = {}) {
 
 test('admin saves announcements and visitors see only what is live', async t => {
   const { call, store, audits, tick } = await setup(t);
-  assert.deepEqual((await call('/api/site/notices')).data, { maintenance: { on: false, message: '' }, announcements: [] });
+  assert.deepEqual((await call('/api/site/notices')).data, { season: { name: 'off', effects: true, accent: true }, maintenance: { on: false, message: '' }, announcements: [] });
   const saved = await call('/api/admin/site', { announcements: [{ message: 'New feature is out', kind: 'success' }, { message: 'Later', startsAt: '2026-12-03T00:00:00Z' }], maintenance: { on: true, message: 'Short break at noon' } });
   assert.equal(saved.status, 200);
   assert.equal(saved.data.config.announcements.length, 2);
@@ -133,4 +133,19 @@ test('without storage, banners are empty, feedback says so, and admin routes exp
   assert.equal((await call('/api/feedback', { message: 'A perfectly fine message here' })).status, 503);
   assert.equal((await call('/api/admin/site')).status, 503);
   assert.equal((await call('/api/admin/feedback')).status, 503);
+});
+
+test('season is validated, defaults to off and is visible to visitors', async () => {
+  const { cleanConfig, publicNotices } = await import('../site-control.js');
+  assert.deepEqual(cleanConfig({}).season, { name: 'off', effects: true, accent: true });
+  assert.equal(cleanConfig({ season: { name: '<script>' } }).season.name, 'off');
+  const config = cleanConfig({ season: { name: 'winter', effects: false } });
+  assert.deepEqual(publicNotices(config).season, { name: 'winter', effects: false, accent: true });
+});
+
+test('saving without a season keeps the current one', async t => {
+  const { call } = await setup(t);
+  await call('/api/admin/site', { season: { name: 'winter' } });
+  const saved = await call('/api/admin/site', { announcements: [] });
+  assert.equal(saved.data.config.season.name, 'winter');
 });
