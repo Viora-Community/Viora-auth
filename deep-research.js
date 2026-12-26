@@ -639,7 +639,7 @@ export function createResearchService({
   }
   async function listJobs(email) {
     const owner = ownerHash(email);
-    const keys = (await store.list(`research/${owner}/jobs/`)).slice(-30);
+    const keys = (await store.list(`research/${owner}/jobs/`)).slice(0, 100); // names are random, so read them all before picking the newest
     const jobs = (await Promise.all(keys.map(k => store.getJson(k).catch(() => null)))).filter(j => j && j.owner === owner);
     return jobs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 15).map(j => { const p = publicJob(j, now()); delete p.sources; return p; });
   }

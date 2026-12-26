@@ -34,6 +34,7 @@ import sherlockPlugin from './plugins/catalog/sherlock.js';
 import { runPluginAgent, selectPlugins, pluginChain, buildPrompt as pluginPrompt } from './plugins/agent.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
+import { createAgentService, AgentError } from './agents.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
@@ -481,6 +482,8 @@ async function deleteAccountStorageVersions(email, digest) {
     { prefix: `intel/${digest}.jobs.json`, exact: true },
     { prefix: `community/inbox/${digest.slice(0, 24)}.json`, exact: true }, // undelivered Community messages
     { prefix: `planner-files/${digest}/`, exact: false },
+    { prefix: `agents/${digest}/`, exact: false }, // Viora Agents: own agents, runs and results
+    { prefix: `research/${digest}/`, exact: false }, // Deep Research jobs, notebooks and documents
     ...auditKeys.map(key => ({ prefix: key, exact: true }))
   ];
   let total = 0;
@@ -3003,14 +3006,15 @@ async function pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, i
 }
 
 /* ---------- Deep Research and Notebooks (see deep-research.js) ---------- */
-async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null, fast = false } = {}) {
+async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null, fast = false, final = false, temperature = 0.2 } = {}) {
   const key = process.env.NVIDIA_SEARCH_KEY || process.env.NVIDIA_API_KEY;
   if (!key) throw new ResearchError(503, 'not_configured', 'Deep Research is not configured on the server.');
   /* `fast` is for short, interactive calls (the plan the person is waiting on). The big 550B model can take minutes to answer without
      streaming, and three of them in a row outlast the host's ~100 s request limit, so a plan uses the quick models first with thinking
      off, a short per-model timeout and one overall deadline. Background job steps keep the long per-model timeout. */
   const chain = fast ? [...new Set([...ASSIST.flash.chain, ...(ASSIST.search?.chain || [])])] : (ASSIST.search?.chain || ASSIST.flash.chain);
-  const perModelMs = fast ? 25000 : 60000, deadline = fast ? Date.now() + 70000 : Infinity;
+  /* `final` is a long answer written in the background (an agent's result): it needs more time than a short plan. */
+  const perModelMs = fast && !final ? 25000 : 75000, deadline = fast ? Date.now() + (final ? 170000 : 70000) : Infinity;
   const live = chain.filter(modelUp);
   let last = 'The AI provider is unavailable.', timedOut = false, tried = 0;
   for (const model of live.length ? live : chain.slice(0, 1)) {
@@ -3021,7 +3025,7 @@ async function researchModel(messages, { json: wantJson = false, maxTokens = 200
     const forward = () => controller.abort();
     if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', forward, { once: true });
     try {
-      const ask = withQuick => fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: maxTokens, ...(wantJson ? { response_format: { type: 'json_object' } } : {}), ...(withQuick ? quickKwargs(model) : {}), stream: false }), signal: controller.signal });
+      const ask = withQuick => fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, ...(wantJson ? { response_format: { type: 'json_object' } } : {}), ...(withQuick ? quickKwargs(model) : {}), stream: false }), signal: controller.signal });
       let response = await ask(fast);
       if (fast && response.status === 400 && quickKwargs(model).chat_template_kwargs) { noThinkRejected.add(model); response = await ask(false); }
       if (!response.ok) { last = `The AI provider returned HTTP ${response.status}.`; console.warn('[research]', model, 'answered', response.status); modelFail(model, response.status); continue; }
@@ -3131,6 +3135,76 @@ async function handleDeepResearch(req, res, u) {
   } catch (error) { return fail(error); }
 }
 
+/* ---------- Viora Agents (see agents.js) ---------- */
+const agentStore = { getJson, putJson, deleteObject };
+const agentService = createAgentService({
+  store: agentStore,
+  search: (query, mode, signal) => searchWeb(query, mode, signal),
+  readPage: async (url, signal) => textOf(await safeFetch(url, 0, 8000, signal)),
+  llm: async (messages, options) => {
+    try { return await researchModel(messages, options); }
+    catch (error) { if (error instanceof ResearchError) throw new AgentError(error.status, error.code, error.message.replace('Deep Research is', 'Agents are')); throw error; }
+  },
+  beforeStart: async ({ email, run }) => {
+    if (!b2Ready()) return null;
+    const config = await credits.getConfig();
+    if (!config.enabled) return null;
+    const exempt = await creditExempt({ email }, config);
+    try { return await credits.reserve(normEmail(email), { feature: 'agent', cost: config.costs.agent, requestId: 'agent:' + run.id, exempt, detail: 'Agent: ' + run.agentName }); }
+    catch (error) { if (error instanceof CreditError) throw new AgentError(error.status, error.code, error.message); throw error; }
+  },
+  onFinish: async ({ run, outcome }) => { if (outcome !== 'completed' && run.reservation?.charged) await credits.refund(normEmail(run.email || ''), run.reservation, 'The agent did not finish, credits returned.').catch(error => console.error('[agents] refund failed:', error?.message || error)); }
+});
+async function handleAgents(req, res, u) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (limited('agents:' + user.email, 120)) return json(res, 429, { error: 'Too many requests. Please wait a minute.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Agent storage is not configured.' });
+  const email = user.email, path = u.pathname, method = req.method;
+  const body = async () => { try { return await readBody(req, 30000); } catch { throw new AgentError(400, 'bad_request', 'Invalid or too large request.'); } };
+  try {
+    if (path === '/api/agents' && method === 'GET') {
+      const config = await credits.getConfig().catch(() => null);
+      return json(res, 200, { ...(await agentService.overview(email)), cost: config?.enabled ? config.costs.agent : 0 });
+    }
+    if (path === '/api/agents' && method === 'POST') return json(res, 201, await agentService.createAgent(email, await body()));
+    if (path === '/api/agents/draft' && method === 'POST') {
+      if (limited('agents-draft:' + email, 8)) return json(res, 429, { error: 'Too many drafts. Please wait a minute.' });
+      return json(res, 200, await agentService.draftAgent((await body()).idea));
+    }
+    if (path === '/api/agents/runs' && method === 'POST') return json(res, 202, await agentService.start(email, await body()));
+    const r = path.match(/^\/api\/agents\/runs\/([a-f0-9-]{36})(?:\/(events|cancel))?$/i);
+    if (r) {
+      const id = r[1], action = r[2];
+      if (method === 'GET' && !action) return json(res, 200, await agentService.getRun(email, id));
+      if (method === 'DELETE' && !action) return json(res, 200, await agentService.deleteRun(email, id));
+      if (method === 'POST' && action === 'cancel') return json(res, 200, await agentService.cancel(email, id));
+      if (method === 'GET' && action === 'events') {
+        const done = run => !['queued', 'running'].includes(run.status);
+        await agentService.getRun(email, id); // 404 for anyone but the owner
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...cors() });
+        let off = () => {};
+        const send = run => { if (!res.writableEnded) res.write('event: run\ndata: ' + JSON.stringify(run) + '\n\n'); if (done(run)) { off(); res.end(); } };
+        /* Listen before reading again, so a run that finishes in between is not missed. */
+        off = agentService.subscribe(id, send);
+        const ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
+        res.once('close', () => { clearInterval(ping); off(); });
+        try { send(await agentService.getRun(email, id)); } catch { res.end(); }
+        return;
+      }
+    }
+    const a = path.match(/^\/api\/agents\/([a-f0-9-]{36})$/i);
+    if (a && method === 'PUT') return json(res, 200, await agentService.updateAgent(email, a[1], await body()));
+    if (a && method === 'DELETE') return json(res, 200, await agentService.deleteAgent(email, a[1]));
+    return json(res, 404, { error: 'Not found.' });
+  } catch (error) {
+    if (error instanceof AgentError) return json(res, error.status, { code: error.code, error: error.message });
+    console.error('[agents] request failed:', error?.name || 'error', error?.message || '');
+    if (!res.headersSent) return json(res, 500, { error: 'Something went wrong with agents. Try again.' });
+    res.end();
+  }
+}
+
 const starterService = createStarterService({ search: (query, mode) => searchWeb(query, mode), complete: (messages, options) => flashComplete(messages, options), log: (...args) => console.warn('[starters]', ...args) });
 /* Starters are built on demand too, so the boot-time build is skipped wherever background workers are switched off. Spawned test servers
    point at a scripted AI provider, and a build at boot would use up its first scripted reply. */
@@ -3149,6 +3223,7 @@ http.createServer(async (req, res) => {
     }
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
+    if (u.pathname === '/api/agents' || u.pathname.startsWith('/api/agents/')) return await handleAgents(req, res, u);
     if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks') || u.pathname.startsWith('/api/documents/')) return await handleDeepResearch(req, res, u);
     if (req.method === 'POST' && u.pathname === '/api/admin/login') return await handleAdminPasswordLogin(req, res);
     if (u.pathname.startsWith('/api/admin/')) return await handleAdmin(req, res, u);
