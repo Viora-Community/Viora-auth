@@ -45,6 +45,7 @@ export const FEATURE_CATALOG = [
   { id: 'planner', label: 'Planner assistant', group: 'Labs', default: 1, hint: 'One @planner request handled by Viora Flash.' },
   { id: 'motion', label: 'Viora Motion (image generation)', group: 'Labs', default: 5, hint: 'One generated image. Credits are returned if the image service fails or times out.' },
   { id: 'agent', label: 'Agent task', group: 'Labs', default: 3, hint: 'One goal handed to a Viora Agent. Credits are returned if the agent does not finish.' },
+  { id: 'study', label: 'Flashcards and quiz', group: 'Labs', default: 2, hint: 'One new study set. Credits are returned if it cannot be made.' },
   { id: 'utility', label: 'Background helpers', group: 'Labs', default: 0, hint: 'Very short internal calls such as automatic chat titles (64 tokens or fewer).' }
 ];
 const FEATURE_IDS = new Set(FEATURE_CATALOG.map(f => f.id));

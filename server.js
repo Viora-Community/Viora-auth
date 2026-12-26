@@ -35,6 +35,7 @@ import { runPluginAgent, selectPlugins, pluginChain, buildPrompt as pluginPrompt
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createAgentService, AgentError } from './agents.js';
+import { createStudyService, StudyError } from './study.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
@@ -482,6 +483,7 @@ async function deleteAccountStorageVersions(email, digest) {
     { prefix: `intel/${digest}.jobs.json`, exact: true },
     { prefix: `community/inbox/${digest.slice(0, 24)}.json`, exact: true }, // undelivered Community messages
     { prefix: `planner-files/${digest}/`, exact: false },
+    { prefix: `study/${digest}/`, exact: false }, // flashcard sets
     { prefix: `agents/${digest}/`, exact: false }, // Viora Agents: own agents, runs and results
     { prefix: `research/${digest}/`, exact: false }, // Deep Research jobs, notebooks and documents
     ...auditKeys.map(key => ({ prefix: key, exact: true }))
@@ -3205,6 +3207,50 @@ async function handleAgents(req, res, u) {
   }
 }
 
+/* ---------- Viora Study: flashcards and quizzes (see study.js) ---------- */
+const studyService = createStudyService({
+  store: { getJson, putJson },
+  llm: async messages => {
+    /* The host ends requests after about 100 seconds, so give up (and return the credits) before that. */
+    const signal = AbortSignal.timeout(90000);
+    try { return await researchModel(messages, { json: true, maxTokens: 4500, fast: true, final: true, temperature: 0.4, signal }); }
+    catch (error) { throw new StudyError(502, 'provider_failed', signal.aborted ? 'The AI was too slow. Try again, or ask for fewer cards.' : 'The AI is unavailable right now. Please try again.'); }
+  }
+});
+async function handleStudy(req, res, u) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (limited('study:' + user.email, 120)) return json(res, 429, { error: 'Too many requests. Please wait a minute.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Study storage is not configured.' });
+  const email = user.email, path = u.pathname, method = req.method;
+  const body = async () => { try { return await readBody(req, 1e5); } catch { throw new StudyError(400, 'bad_request', 'Invalid or too large request.'); } };
+  try {
+    if (path === '/api/study' && method === 'GET') {
+      const config = await credits.getConfig().catch(() => null);
+      return json(res, 200, { ...(await studyService.list(email)), cost: config?.enabled ? config.costs.study : 0 });
+    }
+    if (path === '/api/study' && method === 'POST') {
+      const input = await body();
+      if (limited('study-make:' + email, 6)) return json(res, 429, { error: 'Too many new sets. Please wait a minute.' });
+      /* Taken before the model runs; given back automatically if no set is delivered. */
+      const charged = await chargeCredits(req, res, user, { feature: 'study', cost: config => config.costs.study, requestId: input.requestId ? 'study:' + String(input.requestId).slice(0, 60) : '' });
+      if (!charged) return;
+      return json(res, 201, await studyService.create(email, input));
+    }
+    const m = path.match(/^\/api\/study\/([a-f0-9-]{36})(?:\/(progress))?$/i);
+    if (m) {
+      if (!m[2] && method === 'GET') return json(res, 200, await studyService.get(email, m[1]));
+      if (!m[2] && method === 'DELETE') return json(res, 200, await studyService.remove(email, m[1]));
+      if (m[2] && method === 'POST') return json(res, 200, await studyService.record(email, m[1], (await body()).results));
+    }
+    return json(res, 404, { error: 'Not found.' });
+  } catch (error) {
+    if (error instanceof StudyError) return json(res, error.status, { code: error.code, error: error.message });
+    console.error('[study] request failed:', error?.name || 'error', error?.message || '');
+    return json(res, 500, { error: 'Something went wrong. Try again.' });
+  }
+}
+
 const starterService = createStarterService({ search: (query, mode) => searchWeb(query, mode), complete: (messages, options) => flashComplete(messages, options), log: (...args) => console.warn('[starters]', ...args) });
 /* Starters are built on demand too, so the boot-time build is skipped wherever background workers are switched off. Spawned test servers
    point at a scripted AI provider, and a build at boot would use up its first scripted reply. */
@@ -3224,6 +3270,7 @@ http.createServer(async (req, res) => {
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
     if (u.pathname === '/api/agents' || u.pathname.startsWith('/api/agents/')) return await handleAgents(req, res, u);
+    if (u.pathname === '/api/study' || u.pathname.startsWith('/api/study/')) return await handleStudy(req, res, u);
     if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks') || u.pathname.startsWith('/api/documents/')) return await handleDeepResearch(req, res, u);
     if (req.method === 'POST' && u.pathname === '/api/admin/login') return await handleAdminPasswordLogin(req, res);
     if (u.pathname.startsWith('/api/admin/')) return await handleAdmin(req, res, u);
