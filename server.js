@@ -27,6 +27,8 @@ import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH }
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { createFaceService } from './face.js';
+import { writeResume, resumeInput, ResumeError } from './resume.js';
+import { createBriefingService } from './briefing.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionImageService } from './motion-image.js';
 import { createPluginService } from './plugins/service.js';
@@ -3260,6 +3262,30 @@ async function handleStudy(req, res, u) {
 }
 
 const starterService = createStarterService({ search: (query, mode) => searchWeb(query, mode), complete: (messages, options) => flashComplete(messages, options), log: (...args) => console.warn('[starters]', ...args) });
+const briefingService = createBriefingService();
+async function handleLabsExtras(req, res, u) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  const email = normEmail(user.email);
+  if (u.pathname === '/api/briefing') {
+    if (req.method !== 'GET') return json(res, 405, { error: 'The briefing can only be read here.' });
+    if (limited('briefing:' + email, 30)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+    return json(res, 200, await briefingService.get());
+  }
+  if (req.method !== 'POST') return json(res, 405, { error: 'Send your details to write a resume.' });
+  if (limited('resume:' + email, 6)) return json(res, 429, { error: 'Too many drafts. Please wait a minute.' });
+  try {
+    let body; try { body = await readBody(req, 20000); } catch { return json(res, 400, { error: 'Invalid or too large request.' }); }
+    const input = resumeInput(body);
+    const charged = await chargeCredits(req, res, user, { feature: 'resume', cost: config => config.costs.resume, requestId: body.requestId ? 'resume:' + String(body.requestId).slice(0, 60) : '' });
+    if (!charged) return;
+    return json(res, 200, await writeResume(input, flashComplete));
+  } catch (error) {
+    if (error instanceof ResumeError) return json(res, error.status, { error: error.message });
+    console.error('[resume] request failed:', error?.message || error);
+    return json(res, 500, { error: 'Something went wrong. Try again.' });
+  }
+}
 /* Starters are built on demand too, so the boot-time build is skipped wherever background workers are switched off. Spawned test servers
    point at a scripted AI provider, and a build at boot would use up its first scripted reply. */
 if (process.env.NODE_ENV !== 'test' && process.env.INTEL_WORKER_DISABLED !== '1' && process.env.STARTERS_DISABLED !== '1') starterService.start();
@@ -3435,6 +3461,7 @@ http.createServer(async (req, res) => {
 
     // This account's credits: balance, allowance, reset time, costs and recent usage. Read-only: nothing here can change a balance.
     // Starter prompts for an empty chat (rebuilt every two hours) and follow-up questions written for one conversation.
+    if (u.pathname === '/api/briefing' || u.pathname === '/api/resume') return await handleLabsExtras(req, res, u);
     if (u.pathname === '/api/starters') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });

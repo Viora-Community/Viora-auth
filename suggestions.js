@@ -133,6 +133,18 @@ export function parseHeadlines(xml) {
   return out;
 }
 
+/** Headlines with their link and publisher, for pages that show them to people. */
+export function parseNews(xml) {
+  const out = [];
+  for (const match of String(xml || '').matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
+    const item = match[1], full = tag(item, 'title'), url = tag(item, 'link'), source = tag(item, 'source');
+    const title = source && full.endsWith(' - ' + source) ? full.slice(0, -(source.length + 3)) : full;
+    if (title.length < 4 || SENSITIVE.test(title) || !/^https:\/\//.test(url)) continue;
+    out.push({ title: title.slice(0, 200), url, source: source.slice(0, 60) });
+  }
+  return out;
+}
+
 /** Today's headlines as plain lines for the model. Feeds that fail are skipped; an empty list means none could be reached. */
 export async function fetchHeadlineLines({ fetchImpl = globalThis.fetch, feeds = HEADLINE_FEEDS, limit = 18 } = {}) {
   const pages = await Promise.all(feeds.map(async feed => {
