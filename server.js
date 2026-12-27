@@ -26,6 +26,7 @@ import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
+import { createFaceService } from './face.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionImageService } from './motion-image.js';
 import { createPluginService } from './plugins/service.js';
@@ -1142,6 +1143,7 @@ async function handleSessionChange(req, res, changingPassword) {
     const record = await getJson(key);
     if (!record || (record.sessionVersion || 0) !== (user.sv || 0)) return json(res, 401, { error: 'Please sign in again.' });
     const next = { ...record, sessionVersion: (record.sessionVersion || 0) + 1 };
+    delete next.face; // "other devices are signed out" has to include devices that could sign back in with a face
     if (changingPassword) {
       if (!record.passwordHash) return json(res, 400, { error: 'This account signs in with Google. Change your password with Google.' });
       if (tooMany('change:' + user.email)) return json(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
@@ -1172,8 +1174,8 @@ async function handleRecover(req, res) {
     const record = await getJson(key);
     const left = record && record.status !== 'suspended' ? consumeRecoveryCode(record.recoveryHashes, body.code) : null;
     if (!left) { await writeAdminAudit(email, 'account_recovery', email, 'denied'); return json(res, 401, { error: 'That email and recovery code do not match.' }); }
-    // Recovery is for a lost or taken-over account, so passkeys added before it stop working too.
-    const { passkeys = [], ...kept } = record;
+    // Recovery is for a lost or taken-over account, so passkeys and face sign-in added before it stop working too.
+    const { passkeys = [], face: _face, ...kept } = record;
     await putJson(key, { ...kept, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
     await Promise.allSettled(passkeys.map(p => deleteObject(passkeyIndexKey(p.id))));
     accountAuthCache.delete(email);
@@ -1378,6 +1380,11 @@ const proxiedIp = req => String(req.headers['x-forwarded-for'] || '').split(',')
 const handlePasskeys = createPasskeyService({
   site: SITE, b2Ready, getJson, putJson, deleteObject, userKey, userOf, readBody, json, sign, tooMany,
   audit: writeAdminAudit, limited: k => limited(k, 20), clientKey: proxiedIp, forgetAuthCache: email => accountAuthCache.delete(email)
+});
+const handleFace = createFaceService({
+  site: SITE, secret: TOKEN_SECRET, b2Ready, getJson, putJson, userKey, userOf, readBody, json, sign, tooMany,
+  isAdmin: (email, record) => ADMIN_EMAILS.has(email) || record?.role === 'admin',
+  audit: writeAdminAudit, limited: k => limited(k, 10), clientKey: proxiedIp, forgetAuthCache: email => accountAuthCache.delete(email)
 });
 
 /** An email, or an account id, to the account's email. */
@@ -1966,6 +1973,7 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
     if (old?.emailVerified === false) {
       delete oldKept.recoveryHashes;
       delete oldKept.passkeys;
+      delete oldKept.face;
       oldKept.sessionVersion = (old.sessionVersion || 0) + 1;
       accountAuthCache.delete(normEmail(user.email));
     }
@@ -3636,6 +3644,7 @@ http.createServer(async (req, res) => {
     if (u.pathname === '/api/account/sessions/revoke-others' && req.method === 'POST') return await handleSessionChange(req, res, false);
     if (u.pathname === '/api/auth/recover' && req.method === 'POST') return await handleRecover(req, res);
     if (await handlePasskeys(req, res, u)) return;
+    if (await handleFace(req, res, u)) return;
 
     if (u.pathname === '/api/account/delete' && req.method === 'POST') {
       const bearer = (req.headers.authorization || '').replace(/^Bearer /, '');

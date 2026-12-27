@@ -184,6 +184,12 @@ Audio is handled in memory for one request: it is never written to disk, never l
 **NVIDIA** (fallback) is *not* the same request format. The hosted `whisper-large-v3` is a Riva **gRPC** service: `grpc.nvcf.nvidia.com:443`, method `/nvidia.riva.asr.RivaSpeechRecognition/Recognize`, metadata `function-id` and `authorization: Bearer $NVIDIA_API_KEY`, a protobuf `RecognizeRequest`, and audio that must be mono 16-bit WAV, OPUS or FLAC. Browser recordings are webm or mp4, so the server converts them to mono 16 kHz FLAC with `ffmpeg` (stdin to stdout, nothing on disk). The protobuf and gRPC framing are written against `node:http2`, so the server still has no dependencies. Render's Node runtime does not include ffmpeg by default: without it the NVIDIA fallback reports itself unavailable and Groq alone is used.
 
 
+## Face sign-in
+Camera-based sign-in (`face.js`). The browser turns the face into 128 numbers and sends only those; they are stored AES-encrypted (key derived from `TOKEN_SECRET`, so changing it means everyone sets up again).
+- Works only on a browser where it was set up: sign-in needs that browser's random device key **and** a matching face. A new setup needs the password (or a sign-in within 10 minutes).
+- Five misses pause the device for 15 minutes. Changing the password, "sign out other devices" and account recovery turn it off. Not available to administrators.
+- Limits: the head-turn check and face matching input come from the browser, so this is a convenience sign-in, weaker than a passkey.
+
 ## Passkeys
 
 WebAuthn sign-in using `@simplewebauthn/server`, the server's only npm dependency, so the Render build command must run `npm install`.
