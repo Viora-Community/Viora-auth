@@ -215,6 +215,21 @@ export function createAgentService({ store, search, readPage, llm, now = () => D
     return { builtin: BUILTIN_AGENTS.map(({ instructions, needsWeb, strong, ...a }) => a), custom, runs };
   }
 
+  /** For "auto": picks the agent that suits the goal best. Their own agents are offered too. Falls back to the Researcher. */
+  async function pickAgent(owner, goal) {
+    const choices = [...await loadCustom(owner), ...BUILTIN_AGENTS];
+    const recent = (startLog.get(owner) || []).filter(t => now() - t < 3600e3);
+    const fallback = BUILTIN_AGENTS[0].id;
+    if (recent.length >= L.startsPerHour) return fallback; // start() refuses this request anyway: do not spend a model call on it
+    try {
+      const out = parseJson(await llm([
+        { role: 'system', content: `Pick the one agent best suited to the person's goal. Return ONLY JSON {"agent":"<id>"}.\n\n${choices.map(a => `${a.id}: ${oneLine(a.name, L.maxName)}. ${oneLine(a.description, L.maxDescription)}`).join('\n')}` },
+        { role: 'user', content: goal }
+      ], { json: true, maxTokens: 100, fast: true }));
+      return choices.some(a => a.id === out?.agent) ? out.agent : fallback;
+    } catch { return fallback; }
+  }
+
   async function start(email, input) {
     const owner = ownerHash(email);
     const goal = clean(input?.goal, L.maxGoal);
@@ -224,7 +239,8 @@ export function createAgentService({ store, search, readPage, llm, now = () => D
       previous = await loadRun(owner, input.followUpOf);
       if (!previous || previous.status !== 'completed') throw new AgentError(404, 'not_found', 'The earlier result was not found.');
     }
-    const agentId = String(input?.agentId || previous?.agentId || '');
+    let agentId = String(input?.agentId || previous?.agentId || '');
+    if (agentId === 'auto') agentId = await pickAgent(owner, goal);
     const agent = (await findAgent(owner, agentId)) || (previous && { id: previous.agentId, name: previous.agentName, icon: previous.icon, instructions: previous.instructions, web: previous.web, strong: previous.strong });
     if (!agent) throw new AgentError(404, 'not_found', 'Agent not found.');
 
@@ -238,7 +254,7 @@ export function createAgentService({ store, search, readPage, llm, now = () => D
 
     const run = {
       id: newId(), owner, email: String(email || '').trim().toLowerCase(), agentId: agent.id, agentName: agent.name, icon: agent.icon, instructions: agent.instructions,
-      strong: !!agent.strong, goal, web: typeof input?.web === 'boolean' ? input.web : !!agent.web, status: 'queued', activity: 'Getting ready', createdAt: iso(), finishedAt: null,
+      strong: !!agent.strong, goal, web: typeof input?.web === 'boolean' ? input.web : !!(previous ? previous.web : agent.web), status: 'queued', activity: 'Getting ready', createdAt: iso(), finishedAt: null,
       followUpOf: previous?.id || null, steps: [], sources: previous ? previous.sources.map(s => ({ ...s })) : [], result: '', error: '', warnings: [], reservation: null
     };
     const entry = { controller: new AbortController(), owner, run };

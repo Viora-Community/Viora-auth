@@ -156,3 +156,19 @@ test('a second search that finds only pages already read is not shown as failed'
   const run = await settle(svc, 'a@x.com', (await svc.start('a@x.com', { agentId: 'researcher', goal: 'Is coffee healthy?' })).id);
   assert.deepEqual(run.steps.map(s => s.status), ['done', 'done', 'done']);
 });
+
+test('"auto" picks the agent the model names, and falls back to the Researcher', async () => {
+  for (const [reply, expected] of [['{"agent":"writer"}', 'writer'], ['{"agent":"nobody"}', 'researcher'], ['not json', 'researcher']]) {
+    const base = fakeLlm();
+    const { svc } = make({}, { llm: async (m, o) => (m[0].content.startsWith('Pick the one agent') ? reply : base.llm(m, o)) });
+    const run = await settle(svc, 'a@x.com', (await svc.start('a@x.com', { agentId: 'auto', goal: 'Write a poem' })).id);
+    assert.equal(run.agentId, expected);
+  }
+});
+
+test('a follow-up keeps the web choice of the earlier run', async () => {
+  const { svc } = make();
+  const first = await settle(svc, 'a@x.com', (await svc.start('a@x.com', { agentId: 'researcher', goal: 'Is coffee healthy?', web: false })).id);
+  const next = await settle(svc, 'a@x.com', (await svc.start('a@x.com', { followUpOf: first.id, goal: 'Make it shorter' })).id);
+  assert.equal(next.web, false);
+});
