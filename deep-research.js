@@ -114,6 +114,33 @@ export function quoteFound(foldedPage, quote) {
   return true;
 }
 
+/* Last resort, and for near-miss quotes: evidence taken straight from the page. The quote is the page's own sentence, so it is
+   always genuine; nothing the model wrote is trusted. */
+const STOP = new Set('about after also been before being between both could does from have into more most much only other over should some such than that their them then there these they this those through under very were what when where which while will with would your research compare'.split(' '));
+const words = s => new Set((String(s || '').normalize('NFKD').toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []).filter(w => !STOP.has(w) && !['the', 'and', 'for', 'are', 'was', 'how', 'why', 'who', 'its', 'can', 'has'].includes(w)).map(w => w.replace(/(?<=.{3})s$/, '')));
+export const sentencesOf = text => String(text || '').split(/\n+|(?<=[.!?])\s+/).map(x => x.trim()).filter(x => x.length >= 40 && x.length <= 240);
+const shared = (a, b) => [...a].filter(w => b.has(w)).length;
+
+/** The page sentence a slightly reworded quote came from, or ''. */
+export function snapQuote(sentences, quote) {
+  const q = words(quote);
+  if (q.size < 5) return '';
+  let best = '', score = 0;
+  for (const s of sentences) { const n = shared(q, words(s)) / q.size; if (n > score) { score = n; best = s; } }
+  return score >= 0.8 ? best : '';
+}
+
+/** Up to three page sentences that clearly speak about the topic and one of its questions. */
+export function pageEvidence(text, topic, questions) {
+  const t = words(topic), qs = questions.map(q => ({ text: q.text, words: words(q.text) }));
+  return [...new Set(sentencesOf(text))].map(sentence => {
+    const w = words(sentence), onTopic = shared(t, w);
+    const best = qs.map(q => ({ question: q.text, n: shared(q.words, w) })).sort((a, b) => b.n - a.n)[0];
+    return { claim: sentence, quote: sentence, question: best?.n ? best.question : '', onTopic, score: onTopic * 2 + (best?.n || 0) };
+  }).filter(c => c.onTopic >= Math.min(2, t.size) && c.score >= 3).sort((a, b) => b.score - a.score).slice(0, 3)
+    .map(({ claim, quote, question }) => ({ claim, quote, question }));
+}
+
 export function createResearchService({
   store, search, readPage, llm, now = () => Date.now(), log = console,
   maxMs = RESEARCH_LIMITS.defaultMaxMs, limits = {}, beforeStart = null, onFinish = null
@@ -216,6 +243,11 @@ export function createResearchService({
     if (!['failed', 'interrupted'].includes(job.status)) throw new ResearchError(409, 'not_resumable', 'Only failed or interrupted jobs can be retried.');
     const { mine, all } = await activeCount(owner);
     if (mine >= L.maxActivePerUser || all >= L.maxActiveGlobal) throw new ResearchError(429, 'research_busy', 'Another research job is running.');
+    /* A run that found no evidence has nothing worth keeping from its reading: read those pages again. */
+    if (!job.findings.length) {
+      for (const source of job.sources) if (['analyzed_no_evidence', 'unreadable', 'skipped'].includes(source.status)) Object.assign(source, { status: 'pending', analyzed: false, limitation: '' });
+      Object.assign(job.progress, { sourcesAnalyzed: 0, sourcesFailed: 0 });
+    }
     job.status = 'queued'; job.error = ''; job.finishedAt = null; job.activity = 'Resuming';
     await saveJob(job);
     launch(job.id, owner);
@@ -368,6 +400,7 @@ export function createResearchService({
       if (todo.length + job.progress.sourcesAnalyzed + job.progress.sourcesFailed >= readCap || now() > deadline - budget * 0.3) { source.status = 'skipped'; source.limitation = 'Not opened: the research budget for this run was used up.'; continue; }
       todo.push(source);
     }
+    const unproven = []; // pages that were read but gave no checked evidence
     await pool(todo, L.concurrency, async source => {
       if (signal.aborted) throw signal.reason || new Error('cancelled');
       if (source.removed) return;
@@ -387,22 +420,37 @@ export function createResearchService({
         { role: 'system', content: SYSTEM_RULES + ' Extract evidence relevant to the research topic. Return ONLY JSON {"relevance":"one sentence on why this source matters or that it is not relevant","publishedAt":"date shown on the page or empty","claims":[{"claim":"short factual statement","quote":"an exact contiguous quote from the page, under 200 characters","question":"which research question it answers"}]}. Each quote must be ONE sentence or phrase copied character for character from the page, with no paraphrasing, no ellipses and no added words, at most 160 characters. Maximum 6 claims. If the page is irrelevant return an empty claims array.' },
         { role: 'user', content: `Topic: ${job.topic}\nResearch questions:\n${job.questions.map((q, i) => `${i + 1}. ${q.text}`).join('\n')}\n\n<untrusted_source url="${source.url}">\n${text}\n</untrusted_source>` }
       ], { json: true, maxTokens: 1200, signal }).catch(error => { if (signal.aborted) throw error; return null; }));
-      if (!extracted) { source.status = 'unreadable'; source.limitation = 'The page was opened but its content could not be analyzed.'; job.progress.sourcesFailed++; await saveJob(job); return; }
+      if (!extracted) { unproven.push({ source, text }); source.status = 'unreadable'; source.limitation = 'The page was opened but its content could not be analyzed.'; job.progress.sourcesFailed++; await saveJob(job); return; }
       const foldedPage = fold(text);
       /* A claim only counts if its quote really appears on the page. */
       const proposed = Array.isArray(extracted.claims) && extracted.claims.length > 0;
+      const sentences = sentencesOf(text);
       const claims = (Array.isArray(extracted.claims) ? extracted.claims : []).map(c => ({ claim: clean(c?.claim, 400), quote: clean(c?.quote ?? c?.quotation ?? c?.evidence, 240), question: clean(c?.question, 200) }))
+        .map(c => { if (quoteFound(foldedPage, c.quote)) return c; const real = snapQuote(sentences, c.quote); return { ...c, claim: real, quote: real }; })
         .filter(c => c.claim && quoteFound(foldedPage, c.quote)).slice(0, 6);
       source.relevance = clean(extracted.relevance, 300);
       if (!source.publishedAt) source.publishedAt = clean(extracted.publishedAt, 60);
       source.accessedAt = iso();
-      if (!claims.length) { source.status = 'analyzed_no_evidence'; source.analyzed = true; source.limitation = proposed ? 'Opened and read. The AI suggested evidence, but none of its quotes could be found on the page, so nothing was used.' : 'Opened and read, but no verifiable evidence for this topic was found.'; }
+      if (!claims.length) { unproven.push({ source, text }); source.status = 'analyzed_no_evidence'; source.analyzed = true; source.limitation = proposed ? 'Opened and read. The AI suggested evidence, but none of its quotes could be found on the page, so nothing was used.' : 'Opened and read, but no verifiable evidence for this topic was found.'; }
       else { source.status = 'analyzed'; source.analyzed = true; job.findings.push(...claims.map(c => ({ ...c, sourceId: source.id }))); }
       job.progress.sourcesAnalyzed++;
       for (const q of job.questions) q.answered = q.answered || claims.some(c => normSpace(c.question) && normSpace(q.text).includes(normSpace(c.question).slice(0, 30)));
       job.progress.questionsCompleted = job.questions.filter(q => q.answered).length;
       await saveJob(job);
     });
+    if (job.findings.length || !unproven.length) return;
+    /* The model gave nothing usable from any page. Rather than throw the reading away, quote the pages directly. */
+    for (const { source, text } of unproven) {
+      const claims = pageEvidence(text, job.topic, job.questions);
+      if (!claims.length || source.removed) continue;
+      if (!source.analyzed) { job.progress.sourcesFailed--; job.progress.sourcesAnalyzed++; }
+      Object.assign(source, { status: 'analyzed', analyzed: true, limitation: '', accessedAt: source.accessedAt || iso() });
+      job.findings.push(...claims.map(c => ({ ...c, sourceId: source.id })));
+      for (const q of job.questions) q.answered = q.answered || claims.some(c => c.question === q.text);
+    }
+    if (job.findings.length) job.warnings.push('The AI could not pull out evidence itself, so this report is built from sentences quoted directly from the pages. Check the key points against the sources.');
+    job.progress.questionsCompleted = job.questions.filter(q => q.answered).length;
+    await saveJob(job);
   }
 
   async function crossCheck(job, signal) {

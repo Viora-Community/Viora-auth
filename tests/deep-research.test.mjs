@@ -143,3 +143,30 @@ test('a source whose quotes differ only in punctuation still yields evidence', a
   assert.equal(done.status, 'completed');
   assert.ok(done.progress.sourcesAnalyzed >= 1);
 });
+
+const REAL = ['Sourdough bread rises because wild yeast in the starter produces carbon dioxide gas.', 'Bakers have made sourdough bread for thousands of years in many parts of the world.', 'Subscribe to our newsletter for weekly offers and discounts from the shop.'].join('\n');
+const breadLlm = claims => async (messages) => {
+  const sys = messages[0].content;
+  if (sys.includes('Extract evidence')) return JSON.stringify({ relevance: 'bread', claims });
+  if (sys.includes('Compare the evidence')) return JSON.stringify({ conflicts: [], unsupported: [], gaps: [] });
+  return '# Research Report: Sourdough bread\n\nWild yeast makes it rise [S1]. ' + 'Detail. '.repeat(80);
+};
+const runBread = async claims => {
+  const { svc, store } = make({ llm: breadLlm(claims), readPage: async url => { if (url.includes('blocked')) throw new Error('HTTP 403'); return { title: 'Bread', text: REAL }; } });
+  const done = await wait(svc, 'c@x.com', (await svc.start('c@x.com', { topic: 'Sourdough bread', plan: '1. Why does sourdough bread rise?' })).id);
+  const job = store.m.get([...store.m.keys()].find(k => k.includes('/jobs/')));
+  return { done, job };
+};
+
+test('when the model returns no evidence, real sentences from the pages are used', async () => {
+  const { done, job } = await runBread([]);
+  assert.equal(done.status, 'completed');
+  assert.ok(job.findings.length && job.findings.every(f => REAL.includes(f.quote) && !f.quote.includes('newsletter')));
+  assert.ok(done.warnings.some(w => /quoted directly/.test(w)));
+});
+
+test('a slightly reworded quote is replaced by the page\'s own sentence', async () => {
+  const { done, job } = await runBread([{ claim: 'Yeast makes gas', quote: 'Sourdough bread rises since the wild yeast in a starter produces carbon dioxide gas', question: 'Why does sourdough bread rise?' }]);
+  assert.equal(done.status, 'completed');
+  assert.equal(job.findings[0].quote, REAL.split('\n')[0]);
+});
