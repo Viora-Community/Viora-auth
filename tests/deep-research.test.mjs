@@ -70,7 +70,7 @@ test('research reports land in the default Research Reports notebook, or in the 
   const mine = await svc.createNotebook('a@x.com', { title: 'AI tools', description: 'Coding assistants' });
   const second = await wait(svc, 'a@x.com', (await svc.start('a@x.com', { topic: 'Another assistants topic', plan: '1. What?', bookId: mine.id })).id);
   assert.equal(second.bookId, mine.id); assert.equal((await svc.getNotebook('a@x.com', mine.id)).documentCount, 1);
-  await assert.rejects(svc.start('a@x.com', { topic: 'Wrong notebook topic', plan: '1. What?', bookId: first.bookId.replace(/.$/, '0') }), e => e.status === 404);
+  await assert.rejects(svc.start('a@x.com', { topic: 'Wrong notebook topic', plan: '1. What?', bookId: first.bookId.replace(/.$/, c => (c === '0' ? '1' : '0')) }), e => e.status === 404);
   const list = await svc.listNotebooks('a@x.com');
   assert.equal(list.notebooks.length, 2); assert.equal(list.recent.length, 2);
 });
